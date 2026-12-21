@@ -411,3 +411,5 @@ Para manter o MVP enxuto, ultraestável e focado na qualidade da transmissão:
   1. **Multistream Simultâneo:** implementar `AndroidMultiStreamEngine` sob a interface `StreamOutputEngine` já existente para transmitir simultaneamente para YouTube + Twitch + Kick com um único encode H.264.
   2. **Adaptador Automático de Bitrate (ABR):** acoplar `BitrateAdapter` do `RootEncoder` a `onNewBitrate` para reduzir e recuperar o bitrate H.264 automaticamente em oscilações severas de rede móvel 4G/5G.
   3. **Controles Ópticos Avançados:** toque para foco/exposição (`AF/AE Metering`), lanterna traseira e zoom contínuo suave na câmera principal.
+
+> Para acompanhar as correções técnicas mapeadas, o checklist de validação em hardware real (Galaxy S25 FE e Galaxy Tab S10 Lite) e o planejamento detalhado de curto e médio prazo, consulte [ROADMAP.md](./ROADMAP.md).
