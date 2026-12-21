@@ -1,0 +1,234 @@
+package com.yourlive.your_live
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.view.WindowManager
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.yourlive.your_live.streaming.PipRenderState
+import com.yourlive.your_live.streaming.StreamSessionCoordinator
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+
+    companion object {
+        private const val METHOD_CHANNEL = "com.yourlive.app/stream_methods"
+        private const val EVENT_CHANNEL = "com.yourlive.app/stream_events"
+        private const val PERMISSION_REQUEST_CODE = 9401
+    }
+
+    private var pendingPermissionResult: MethodChannel.Result? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    StreamSessionCoordinator.setEventListener { payload ->
+                        events?.success(payload)
+                    }
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    StreamSessionCoordinator.setEventListener(null)
+                }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                handleMethodCall(flutterEngine, call, result)
+            }
+    }
+
+    private fun handleMethodCall(
+        flutterEngine: FlutterEngine,
+        call: MethodCall,
+        result: MethodChannel.Result,
+    ) {
+        try {
+            when (call.method) {
+                "ensurePermissions" -> {
+                    ensureRuntimePermissions(result)
+                }
+
+                "initializeOrUpdatePreview" -> {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
+                    val width = (args["width"] as? Number)?.toInt() ?: 1280
+                    val height = (args["height"] as? Number)?.toInt() ?: 720
+                    val fps = (args["fps"] as? Number)?.toInt() ?: 30
+                    val preferredMode = (args["preferredMode"] as? String) ?: "dual"
+                    val pipMap = args["pipLayout"] as? Map<*, *>
+                    val pipState = parsePipState(pipMap)
+
+                    val response = StreamSessionCoordinator.initializeOrUpdatePreview(
+                        context = applicationContext,
+                        textureRegistry = flutterEngine.renderer,
+                        width = width,
+                        height = height,
+                        fps = fps,
+                        preferredMode = preferredMode,
+                        pipState = pipState,
+                    )
+                    result.success(response)
+                }
+
+                "startBroadcast" -> {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
+                    val url = args["url"] as? String
+                        ?: throw IllegalArgumentException("URL RTMP/RTMPS ausente.")
+                    val platformLabel = (args["platformLabel"] as? String) ?: "Live"
+                    val width = (args["width"] as? Number)?.toInt() ?: 1280
+                    val height = (args["height"] as? Number)?.toInt() ?: 720
+                    val fps = (args["fps"] as? Number)?.toInt() ?: 30
+                    val videoBitrateBps = (args["videoBitrateBps"] as? Number)?.toInt() ?: 4_000_000
+                    val audioBitrateBps = (args["audioBitrateBps"] as? Number)?.toInt() ?: 128_000
+                    val audioSampleRate = (args["audioSampleRate"] as? Number)?.toInt() ?: 44100
+                    val stereo = (args["stereo"] as? Boolean) ?: true
+
+                    StreamSessionCoordinator.startBroadcast(
+                        context = applicationContext,
+                        url = url,
+                        platformLabel = platformLabel,
+                        width = width,
+                        height = height,
+                        fps = fps,
+                        videoBitrateBps = videoBitrateBps,
+                        audioBitrateBps = audioBitrateBps,
+                        audioSampleRate = audioSampleRate,
+                        stereo = stereo,
+                    )
+                    result.success(null)
+                }
+
+                "stopBroadcast" -> {
+                    StreamSessionCoordinator.stopBroadcast()
+                    result.success(null)
+                }
+
+                "setCameraMode" -> {
+                    val mode = call.argument<String>("mode") ?: "back"
+                    val applied = StreamSessionCoordinator.setCameraMode(mode)
+                    result.success(applied)
+                }
+
+                "updatePipLayout" -> {
+                    val args = call.arguments as? Map<*, *>
+                    StreamSessionCoordinator.updatePipLayout(parsePipState(args))
+                    result.success(null)
+                }
+
+                "setMicrophoneMuted" -> {
+                    val muted = call.argument<Boolean>("muted") ?: false
+                    StreamSessionCoordinator.setMicrophoneMuted(muted)
+                    result.success(null)
+                }
+
+                "updateVideoBitrate" -> {
+                    val bps = call.argument<Number>("videoBitrateBps")?.toInt() ?: 4_000_000
+                    StreamSessionCoordinator.updateVideoBitrate(bps)
+                    result.success(null)
+                }
+
+                "setAppInBackground" -> {
+                    val inBg = call.argument<Boolean>("inBackground") ?: false
+                    StreamSessionCoordinator.setAppInBackground(inBg)
+                    result.success(null)
+                }
+
+                "setKeepScreenOn" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    runOnUiThread {
+                        if (enabled) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+                    result.success(null)
+                }
+
+                "disposeEngine" -> {
+                    StreamSessionCoordinator.disposeAll()
+                    result.success(null)
+                }
+
+                else -> result.notImplemented()
+            }
+        } catch (e: Exception) {
+            result.error("STREAM_ENGINE_ERROR", e.message, null)
+        }
+    }
+
+    private fun parsePipState(map: Map<*, *>?): PipRenderState {
+        if (map == null) return PipRenderState()
+        return PipRenderState(
+            isFrontInPip = (map["isFrontInPip"] as? Boolean) ?: true,
+            normX = (map["normX"] as? Number)?.toFloat() ?: 0.68f,
+            normY = (map["normY"] as? Number)?.toFloat() ?: 0.64f,
+            scale = (map["scale"] as? Number)?.toFloat() ?: 0.28f,
+            mirrorFront = (map["mirrorFront"] as? Boolean) ?: true,
+        )
+    }
+
+    private fun ensureRuntimePermissions(result: MethodChannel.Result) {
+        val required = mutableListOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO,
+        )
+        // Notificações são solicitadas para exibir o status do ForegroundService na One UI 9,
+        // mas apenas CAMERA + RECORD_AUDIO bloqueiam o uso do estúdio se negadas.
+        val requestList = mutableListOf<String>().apply {
+            addAll(required)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        val missing = requestList.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        val coreGranted = required.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+
+        if (missing.isEmpty() || (coreGranted && pendingPermissionResult != null)) {
+            result.success(true)
+            return
+        }
+
+        pendingPermissionResult = result
+        ActivityCompat.requestPermissions(
+            this,
+            missing.toTypedArray(),
+            PERMISSION_REQUEST_CODE,
+        )
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == PERMISSION_REQUEST_CODE) {
+            val callback = pendingPermissionResult
+            pendingPermissionResult = null
+            val camOk = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA,
+            ) == PackageManager.PERMISSION_GRANTED
+            val micOk = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            callback?.success(camOk && micOk)
+        }
+    }
+}

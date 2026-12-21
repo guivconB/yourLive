@@ -1,0 +1,255 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:your_live/app.dart';
+import 'package:your_live/core/utils/rtmp_url_builder.dart';
+import 'package:your_live/domain/interfaces/destination_storage.dart';
+import 'package:your_live/domain/interfaces/stream_output_engine.dart';
+import 'package:your_live/domain/models/camera_mode.dart';
+import 'package:your_live/domain/models/stream_config.dart';
+import 'package:your_live/domain/models/stream_destination.dart';
+import 'package:your_live/domain/models/stream_platform.dart';
+import 'package:your_live/domain/models/stream_telemetry.dart';
+
+final class FakeStreamEngine implements StreamOutputEngine {
+  FakeStreamEngine({this.supportsDual = true});
+
+  final bool supportsDual;
+  final StreamController<EngineTelemetryEvent> telemetryController =
+      StreamController<EngineTelemetryEvent>.broadcast();
+
+  CameraMode currentMode = CameraMode.dualPip;
+  PipLayoutConfig lastPipLayout = const PipLayoutConfig();
+  bool muted = false;
+
+  @override
+  bool get supportsMultiDestination => false;
+
+  @override
+  Stream<EngineTelemetryEvent> get telemetryStream =>
+      telemetryController.stream;
+
+  @override
+  Future<bool> ensurePermissions() async => true;
+
+  @override
+  Future<PreviewInitResult> initializeOrUpdatePreview({
+    required StreamConfig config,
+    required CameraMode preferredMode,
+    required PipLayoutConfig pipLayout,
+    required bool isLandscape,
+    required int displayRotationDegrees,
+  }) async {
+    currentMode = (!supportsDual && preferredMode == CameraMode.dualPip)
+        ? CameraMode.backOnly
+        : preferredMode;
+    lastPipLayout = pipLayout;
+    return PreviewInitResult(
+      textureId: 1,
+      capabilities: DeviceCameraCapabilities(
+        hasBackCamera: true,
+        hasFrontCamera: true,
+        supportsConcurrentCameras: supportsDual,
+        fallbackReason: supportsDual
+            ? null
+            : 'Hardware sem suporte a câmera concorrente.',
+      ),
+      activeMode: currentMode,
+      previewWidth: config.resolution.widthFor(isLandscape: isLandscape),
+      previewHeight: config.resolution.heightFor(isLandscape: isLandscape),
+    );
+  }
+
+  @override
+  Future<void> startBroadcast({
+    required List<StreamDestination> destinations,
+    required StreamConfig config,
+    required bool isLandscape,
+    required int displayRotationDegrees,
+  }) async {
+    telemetryController.add(
+      const EngineTelemetryEvent(
+        type: 'status',
+        phase: BroadcastPhase.live,
+        bitrateBps: 4100000,
+      ),
+    );
+  }
+
+  @override
+  Future<void> stopBroadcast() async {
+    telemetryController.add(
+      const EngineTelemetryEvent(
+        type: 'status',
+        phase: BroadcastPhase.previewReady,
+      ),
+    );
+  }
+
+  @override
+  Future<CameraMode> setCameraMode(CameraMode mode) async {
+    currentMode = mode;
+    return mode;
+  }
+
+  @override
+  Future<void> updatePipLayout(PipLayoutConfig layout) async {
+    lastPipLayout = layout;
+  }
+
+  @override
+  Future<void> setMicrophoneMuted(bool value) async {
+    muted = value;
+  }
+
+  @override
+  Future<void> updateVideoBitrateKbps(int bitrateKbps) async {}
+
+  @override
+  Future<void> setAppInBackground(bool inBackground) async {}
+
+  @override
+  Future<void> setKeepScreenOn(bool enabled) async {}
+
+  @override
+  Future<void> disposeEngine() async {
+    await telemetryController.close();
+  }
+}
+
+final class InMemoryDestinationStorage implements DestinationStorage {
+  StreamPlatform selectedPlatform = StreamPlatform.youtube;
+  StreamConfig config = const StreamConfig();
+  CameraMode preferredMode = CameraMode.dualPip;
+  PipLayoutConfig pip = const PipLayoutConfig();
+  final Map<StreamPlatform, StreamDestination> destinations = {
+    for (final p in StreamPlatform.values)
+      p: StreamDestination(
+        id: p.id,
+        platform: p,
+        serverUrl: p.defaultServerUrl,
+        streamKey: p == StreamPlatform.youtube
+            ? 'mock-youtube-stream-key-0000'
+            : '',
+      ),
+  };
+
+  @override
+  Future<StreamDestination> loadDestination(StreamPlatform platform) async =>
+      destinations[platform]!;
+
+  @override
+  Future<PipLayoutConfig> loadPipLayout() async => pip;
+
+  @override
+  Future<CameraMode> loadPreferredCameraMode() async => preferredMode;
+
+  @override
+  Future<StreamPlatform> loadSelectedPlatform() async => selectedPlatform;
+
+  @override
+  Future<StreamConfig> loadStreamConfig() async => config;
+
+  @override
+  Future<void> saveDestination(StreamDestination destination) async {
+    destinations[destination.platform] = destination;
+  }
+
+  @override
+  Future<void> savePipLayout(PipLayoutConfig layout) async {
+    pip = layout;
+  }
+
+  @override
+  Future<void> savePreferredCameraMode(CameraMode mode) async {
+    preferredMode = mode;
+  }
+
+  @override
+  Future<void> saveSelectedPlatform(StreamPlatform platform) async {
+    selectedPlatform = platform;
+  }
+
+  @override
+  Future<void> saveStreamConfig(StreamConfig value) async {
+    config = value;
+  }
+}
+
+void main() {
+  group('RtmpUrlBuilder', () {
+    test('combina URL RTMPS e Stream Key e mascara segredo', () {
+      const url = 'rtmps://a.rtmps.youtube.com/live2/';
+      const key = 'abcd-1234-efgh-5678';
+
+      expect(RtmpUrlBuilder.validateServerUrl(url), isNull);
+      expect(
+        RtmpUrlBuilder.buildFullEndpoint(serverUrl: url, streamKey: key),
+        'rtmps://a.rtmps.youtube.com/live2/abcd-1234-efgh-5678',
+      );
+      expect(
+        RtmpUrlBuilder.maskEndpoint(serverUrl: url, streamKey: key),
+        'rtmps://a.rtmps.youtube.com/live2/••••••••5678',
+      );
+    });
+
+    test('rejeita esquemas inválidos', () {
+      expect(
+        RtmpUrlBuilder.validateServerUrl('https://youtube.com/live'),
+        isNotNull,
+      );
+    });
+  });
+
+  testWidgets('Modo Dual PiP permite inverter câmeras e iniciar live', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1180, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final engine = FakeStreamEngine(supportsDual: true);
+    final storage = InMemoryDestinationStorage();
+
+    await tester.pumpWidget(YourLiveApp(engine: engine, storage: storage));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('CONTROLE DE ESTÚDIO'), findsOneWidget);
+    expect(find.text('Dual (PiP)'), findsOneWidget);
+    expect(engine.lastPipLayout.isFrontInPip, isTrue);
+
+    await tester.tap(find.text('Inverter Fundo ↔ PiP'));
+    await tester.pump();
+    expect(engine.lastPipLayout.isFrontInPip, isFalse);
+
+    await tester.tap(find.text('Iniciar Live'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('AO VIVO'), findsOneWidget);
+    expect(find.text('4100 kbps'), findsOneWidget);
+  });
+
+  testWidgets('Fallback gracioso quando hardware não suporta Dual Camera', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final engine = FakeStreamEngine(supportsDual: false);
+    final storage = InMemoryDestinationStorage();
+
+    await tester.pumpWidget(YourLiveApp(engine: engine, storage: storage));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(
+      find.text('Hardware sem suporte a câmera concorrente.'),
+      findsOneWidget,
+    );
+    expect(find.text('Alternar para Frontal (Hot-Swap)'), findsOneWidget);
+  });
+}
