@@ -1,8 +1,12 @@
 package com.yourlive.your_live
 
 import android.Manifest
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
+import android.os.Bundle
+import android.view.Display
 import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -23,9 +27,73 @@ class MainActivity : FlutterActivity() {
     }
 
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var liveActive = false
+    private var liveIsLandscape = true
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        syncDisplayToCoordinator()
+        applyOrientationPolicy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        syncDisplayToCoordinator()
+        applyOrientationPolicy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncDisplayToCoordinator()
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        syncDisplayToCoordinator()
+        applyOrientationPolicy()
+    }
+
+    override fun onDestroy() {
+        StreamSessionCoordinator.setBroadcastStateListener(null)
+        super.onDestroy()
+    }
+
+    private fun syncDisplayToCoordinator() {
+        val displayId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.displayId ?: Display.DEFAULT_DISPLAY
+        } else {
+            Display.DEFAULT_DISPLAY
+        }
+        StreamSessionCoordinator.updateDisplayInfo(displayId)
+    }
+
+    /**
+     * Fora da live: usa `FULL_SENSOR` em tela cheia para o aparelho detectar automaticamente
+     * em pé vs. deitado mesmo quando a "Rotação automática" do sistema estiver desligada.
+     * Durante a live: mantém o eixo escolhido (`SENSOR_LANDSCAPE` ou `SENSOR_PORTRAIT`)
+     * para evitar mudança abrupta de proporção H.264, permitindo girar 180° no mesmo eixo.
+     * Em Multi-Window / Split-Screen / DeX: deixa o sistema controlar (`UNSPECIFIED`).
+     */
+    private fun applyOrientationPolicy() {
+        val target = when {
+            isInMultiWindowMode -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            liveActive && liveIsLandscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            liveActive && !liveIsLandscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        }
+        if (requestedOrientation != target) {
+            requestedOrientation = target
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        syncDisplayToCoordinator()
+        StreamSessionCoordinator.setBroadcastStateListener { isLive, isLandscape ->
+            liveActive = isLive
+            liveIsLandscape = isLandscape
+            applyOrientationPolicy()
+        }
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -58,6 +126,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "initializeOrUpdatePreview" -> {
+                    syncDisplayToCoordinator()
                     val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
                     val width = (args["width"] as? Number)?.toInt() ?: 1280
                     val height = (args["height"] as? Number)?.toInt() ?: 720
@@ -79,6 +148,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "startBroadcast" -> {
+                    syncDisplayToCoordinator()
                     val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
                     val url = args["url"] as? String
                         ?: throw IllegalArgumentException("URL RTMP/RTMPS ausente.")

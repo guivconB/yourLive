@@ -1,6 +1,8 @@
 package com.yourlive.your_live.streaming
 
 import android.graphics.SurfaceTexture
+import com.pedro.encoder.input.sources.OrientationConfig
+import com.pedro.encoder.input.sources.OrientationForced
 import com.pedro.encoder.input.sources.video.VideoSource
 
 /**
@@ -42,4 +44,19 @@ class CompositorVideoSource(
     }
 
     override fun isRunning(): Boolean = running
+
+    /**
+     * O `DualCameraGlCompositor` já entrega os frames orientados em `targetWidth x targetHeight`
+     * (tanto em retrato quanto em paisagem, em Dual, Traseira e Frontal).
+     * Sem este override, `StreamBase.prepareVideo(..., rotation = 0)` aplica `cameraOrientation = 270`
+     * e `isPortrait = false`, deixando o vídeo rotacionado em 90° e esticado na live.
+     */
+    override fun getOrientationConfig(): OrientationConfig {
+        val isPortrait = (rotation == 90 || rotation == 270) != (targetHeight > targetWidth)
+        return OrientationConfig(
+            cameraOrientation = 0,
+            isPortrait = isPortrait,
+            forced = OrientationForced.NONE,
+        )
+    }
 }

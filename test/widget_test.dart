@@ -22,6 +22,10 @@ final class FakeStreamEngine implements StreamOutputEngine {
   CameraMode currentMode = CameraMode.dualPip;
   PipLayoutConfig lastPipLayout = const PipLayoutConfig();
   bool muted = false;
+  int previewInitCalls = 0;
+  bool? lastBroadcastLandscape;
+  int? lastBroadcastWidth;
+  int? lastBroadcastHeight;
 
   @override
   bool get supportsMultiDestination => false;
@@ -41,6 +45,7 @@ final class FakeStreamEngine implements StreamOutputEngine {
     required bool isLandscape,
     required int displayRotationDegrees,
   }) async {
+    previewInitCalls += 1;
     currentMode = (!supportsDual && preferredMode == CameraMode.dualPip)
         ? CameraMode.backOnly
         : preferredMode;
@@ -68,6 +73,9 @@ final class FakeStreamEngine implements StreamOutputEngine {
     required bool isLandscape,
     required int displayRotationDegrees,
   }) async {
+    lastBroadcastLandscape = isLandscape;
+    lastBroadcastWidth = config.resolution.widthFor(isLandscape: isLandscape);
+    lastBroadcastHeight = config.resolution.heightFor(isLandscape: isLandscape);
     telemetryController.add(
       const EngineTelemetryEvent(
         type: 'status',
@@ -200,6 +208,27 @@ void main() {
         isNotNull,
       );
     });
+
+    test('usa RTMPS porta 443 como padrão no YouTube e limpa espaços/URL duplicada na chave', () {
+      expect(
+        StreamPlatform.youtube.defaultServerUrl,
+        'rtmps://a.rtmps.youtube.com:443/live2',
+      );
+      expect(
+        RtmpUrlBuilder.buildFullEndpoint(
+          serverUrl: StreamPlatform.youtube.defaultServerUrl,
+          streamKey: ' abcd-1234 \n efgh-5678 ',
+        ),
+        'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234efgh-5678',
+      );
+      expect(
+        RtmpUrlBuilder.buildFullEndpoint(
+          serverUrl: StreamPlatform.youtube.defaultServerUrl,
+          streamKey: 'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234-efgh-5678',
+        ),
+        'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234-efgh-5678',
+      );
+    });
   });
 
   testWidgets('Modo Dual PiP permite inverter câmeras e iniciar live', (
@@ -251,5 +280,44 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Alternar para Frontal (Hot-Swap)'), findsOneWidget);
+  });
+
+  testWidgets('Adapta retrato e paisagem na live e evita recriar preview ao vivo', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final engine = FakeStreamEngine(supportsDual: true);
+    final storage = InMemoryDestinationStorage();
+
+    await tester.pumpWidget(YourLiveApp(engine: engine, storage: storage));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.textContaining('9:16'), findsOneWidget);
+
+    // Simula girar o aparelho para paisagem (deitado)
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+
+    expect(find.textContaining('16:9'), findsOneWidget);
+
+    await tester.tap(find.text('Iniciar Live'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(engine.lastBroadcastLandscape, isTrue);
+    expect(engine.lastBroadcastWidth, 1280);
+    expect(engine.lastBroadcastHeight, 720);
+
+    // Girar durante a live não deve recriar a superfície EGL de preview
+    final callsBeforeRotate = engine.previewInitCalls;
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(engine.previewInitCalls, callsBeforeRotate);
   });
 }

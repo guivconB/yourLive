@@ -10,6 +10,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.display.DisplayManager
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -25,8 +26,8 @@ import android.os.HandlerThread
 import android.util.Log
 import android.util.Range
 import android.util.Size
+import android.view.Display
 import android.view.Surface
-import android.view.WindowManager
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -153,6 +154,8 @@ class DualCameraGlCompositor(
 
     private val cameraManager =
         appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val displayManager =
+        appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
@@ -225,7 +228,20 @@ class DualCameraGlCompositor(
     private var outputHeight = 720
 
     @Volatile
+    private var encoderWidth = 1280
+
+    @Volatile
+    private var encoderHeight = 720
+
+    @Volatile
     private var targetFps = 30
+
+    @Volatile
+    private var activeDisplayId = Display.DEFAULT_DISPLAY
+
+    private var lastConfiguredLongSide = 0
+    private var lastConfiguredShortSide = 0
+    private var lastConfiguredFps = 0
 
     @Volatile
     private var activeMode: String = if (profile.supportsConcurrentCameras) "dual" else "back"
@@ -275,6 +291,14 @@ class DualCameraGlCompositor(
 
         val latch = CountDownLatch(1)
         glHandler?.post {
+            val newLongSide = maxOf(width, height)
+            val newShortSide = minOf(width, height)
+            val captureFormatChanged =
+                lastConfiguredLongSide != 0 &&
+                    (newLongSide != lastConfiguredLongSide ||
+                        newShortSide != lastConfiguredShortSide ||
+                        fps != lastConfiguredFps)
+
             outputWidth = width
             outputHeight = height
             targetFps = fps
@@ -283,6 +307,17 @@ class DualCameraGlCompositor(
 
             flutterPreviewTexture.setDefaultBufferSize(width, height)
             attachPreviewSurfaceOnGlThread(Surface(flutterPreviewTexture))
+
+            // Só reabre as câmeras se resolução base (720p <-> 1080p) ou FPS mudar;
+            // girar retrato <-> paisagem mantém o mesmo longSide/shortSide sem travar o preview.
+            if (captureFormatChanged && encoderEglSurface == EGL14.EGL_NO_SURFACE) {
+                closeBackCameraOnGlThread()
+                closeFrontCameraOnGlThread()
+            }
+            lastConfiguredLongSide = newLongSide
+            lastConfiguredShortSide = newShortSide
+            lastConfiguredFps = fps
+
             reconcileCamerasOnGlThread()
 
             if (!running) {
@@ -298,6 +333,8 @@ class DualCameraGlCompositor(
     fun attachEncoderSurface(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
         val latch = CountDownLatch(1)
         glHandler?.post {
+            encoderWidth = width
+            encoderHeight = height
             surfaceTexture.setDefaultBufferSize(width, height)
             releaseEglSurface(encoderEglSurface)
             encoderSurface?.release()
@@ -307,6 +344,10 @@ class DualCameraGlCompositor(
             latch.countDown()
         }
         latch.await(2, TimeUnit.SECONDS)
+    }
+
+    fun updateDisplayInfo(displayId: Int) {
+        activeDisplayId = displayId
     }
 
     fun detachEncoderSurface() {
@@ -639,7 +680,7 @@ class DualCameraGlCompositor(
         // 2. Desenha na Surface do Encoder H.264 do RootEncoder (sempre ativo durante a live, inclusive tela bloqueada)
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
-                drawScene(outputWidth, outputHeight, displayRotDeg)
+                drawScene(encoderWidth, encoderHeight, displayRotDeg)
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, System.nanoTime())
                 EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
             }
@@ -804,9 +845,9 @@ class DualCameraGlCompositor(
     }
 
     private fun currentDisplayRotationDegrees(): Int {
-        val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        @Suppress("DEPRECATION")
-        val rot = wm.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        val display = displayManager.getDisplay(activeDisplayId)
+            ?: displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+        val rot = display?.rotation ?: Surface.ROTATION_0
         return when (rot) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180

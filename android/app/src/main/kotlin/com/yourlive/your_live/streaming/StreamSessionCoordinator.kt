@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Display
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.library.generic.GenericStream
@@ -17,6 +18,7 @@ import io.flutter.view.TextureRegistry
 object StreamSessionCoordinator : ConnectChecker {
     private const val TAG = "StreamCoordinator"
     private const val MAX_RECONNECT_ATTEMPTS = 5
+    private const val SOCKET_TIMEOUT_MS = 15_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -30,7 +32,9 @@ object StreamSessionCoordinator : ConnectChecker {
     private var videoSource: CompositorVideoSource? = null
 
     private var eventSinkCallback: ((Map<String, Any?>) -> Unit)? = null
+    private var broadcastStateListener: ((isLive: Boolean, isLandscape: Boolean) -> Unit)? = null
 
+    private var activeDisplayId = Display.DEFAULT_DISPLAY
     private var currentWidth = 1280
     private var currentHeight = 720
     private var currentFps = 30
@@ -39,9 +43,21 @@ object StreamSessionCoordinator : ConnectChecker {
     private var isMuted = false
     private var userStopping = false
     private var reconnectAttempt = 0
+    private var isBroadcastActive = false
+    private var activeBroadcastLandscape = true
 
     fun setEventListener(listener: ((Map<String, Any?>) -> Unit)?) {
         eventSinkCallback = listener
+    }
+
+    fun setBroadcastStateListener(listener: ((isLive: Boolean, isLandscape: Boolean) -> Unit)?) {
+        broadcastStateListener = listener
+        listener?.invoke(isBroadcastActive, activeBroadcastLandscape)
+    }
+
+    fun updateDisplayInfo(displayId: Int) {
+        activeDisplayId = displayId
+        compositor?.updateDisplayInfo(displayId)
     }
 
     fun initializeOrUpdatePreview(
@@ -77,6 +93,7 @@ object StreamSessionCoordinator : ConnectChecker {
                 )
             },
         ).also {
+            it.updateDisplayInfo(activeDisplayId)
             compositor = it
         }
 
@@ -136,9 +153,11 @@ object StreamSessionCoordinator : ConnectChecker {
         val vid = CompositorVideoSource { compositor }
         val stream = GenericStream(appCtx, this, vid, mic)
         stream.getStreamClient().setReTries(MAX_RECONNECT_ATTEMPTS)
+        stream.getStreamClient().setSocketTimeout(SOCKET_TIMEOUT_MS)
 
         val audioOk = stream.prepareAudio(audioSampleRate, stereo, audioBitrateBps)
-        // rotation = 0 porque o DualCameraGlCompositor já entrega os quadros orientados em width x height
+        // rotation = 0; CompositorVideoSource.getOrientationConfig() informa cameraOrientation = 0
+        // e isPortrait = (height > width) para evitar rotação extra de 270° e estiramento no RootEncoder.
         val videoOk = stream.prepareVideo(width, height, videoBitrateBps, fps, 2, 0)
 
         if (!audioOk || !videoOk) {
@@ -155,6 +174,7 @@ object StreamSessionCoordinator : ConnectChecker {
         microphoneSource = mic
         videoSource = vid
         genericStream = stream
+        notifyBroadcastState(isLive = true, isLandscape = width >= height)
 
         emitEvent(
             mapOf(
@@ -182,6 +202,7 @@ object StreamSessionCoordinator : ConnectChecker {
         mainHandler.removeCallbacksAndMessages(null)
 
         stopGenericStreamOnly()
+        notifyBroadcastState(isLive = false, isLandscape = currentWidth >= currentHeight)
         appContext?.let { StreamingForegroundService.stop(it) }
 
         emitEvent(
@@ -312,6 +333,9 @@ object StreamSessionCoordinator : ConnectChecker {
     override fun onConnectionFailed(reason: String) {
         if (userStopping) return
 
+        val safeReason = sanitizeErrorReason(reason)
+        Log.w(TAG, "RTMP/RTMPS connection failed (attempt=$reconnectAttempt): $safeReason")
+
         val stream = genericStream
         if (stream != null && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
             reconnectAttempt += 1
@@ -328,12 +352,14 @@ object StreamSessionCoordinator : ConnectChecker {
                     "type" to "status",
                     "phase" to "reconnecting",
                     "reconnectAttempt" to reconnectAttempt,
+                    "message" to "Reconectando ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS): $safeReason",
                 ),
             )
 
+            val retryUrl = activeEndpointUrl
             Thread {
                 val retrying = runCatching {
-                    stream.getStreamClient().reTry(delayMs, reason, null)
+                    stream.getStreamClient().reTry(delayMs, reason, retryUrl)
                 }.getOrDefault(false)
 
                 if (!retrying && !userStopping) {
@@ -361,6 +387,7 @@ object StreamSessionCoordinator : ConnectChecker {
     override fun onAuthError() {
         userStopping = true
         stopGenericStreamOnly()
+        notifyBroadcastState(isLive = false, isLandscape = currentWidth >= currentHeight)
         appContext?.let { StreamingForegroundService.stop(it) }
         emitEvent(
             mapOf(
@@ -379,6 +406,7 @@ object StreamSessionCoordinator : ConnectChecker {
         val safeReason = sanitizeErrorReason(rawReason)
         userStopping = true
         stopGenericStreamOnly()
+        notifyBroadcastState(isLive = false, isLandscape = currentWidth >= currentHeight)
         appContext?.let { StreamingForegroundService.stop(it) }
         emitEvent(
             mapOf(
@@ -387,6 +415,14 @@ object StreamSessionCoordinator : ConnectChecker {
                 "message" to "Falha na conexão RTMP/RTMPS: $safeReason",
             ),
         )
+    }
+
+    private fun notifyBroadcastState(isLive: Boolean, isLandscape: Boolean) {
+        isBroadcastActive = isLive
+        activeBroadcastLandscape = isLandscape
+        mainHandler.post {
+            broadcastStateListener?.invoke(isLive, isLandscape)
+        }
     }
 
     /**

@@ -81,7 +81,7 @@ class LiveHudOverlay extends StatelessWidget {
                   _HudMetricPill(
                     icon: Icons.hd_outlined,
                     label:
-                        '${controller.streamConfig.resolution.id} • ${controller.streamConfig.fps}fps • ${controller.cameraMode.shortLabel}',
+                        '${controller.streamConfig.resolution.id} • ${controller.streamConfig.fps}fps • ${controller.previewWidth >= controller.previewHeight ? '16:9' : '9:16'} • ${controller.cameraMode.shortLabel}',
                   ),
                   _IconHudButton(
                     tooltip: controller.coverPreview

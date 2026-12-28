@@ -3,11 +3,14 @@ enum StreamPlatform {
   youtube(
     id: 'youtube',
     label: 'YouTube',
-    defaultServerUrl: 'rtmps://a.rtmps.youtube.com/live2',
+    defaultServerUrl: 'rtmps://a.rtmps.youtube.com:443/live2',
     alternateRtmpUrl: 'rtmp://a.rtmp.youtube.com/live2',
     requiresStreamKey: true,
     editableServerUrl: true,
-    helperText: 'YouTube Studio → Criar → Transmitir ao vivo → Copie a Chave de Transmissão (RTMPS criptografado padrão).',
+    helperText:
+        'YouTube Studio → Criar → Transmitir ao vivo → Copie a Chave de Transmissão. '
+        'Usa RTMPS na porta 443 por padrão (ou toque em RTMP 1935 abaixo). '
+        'Deixe o painel "Transmitir ao vivo" aberto ou com Início Automático ativado.',
   ),
   twitch(
     id: 'twitch',

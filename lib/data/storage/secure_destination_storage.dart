@@ -57,12 +57,20 @@ final class SecureDestinationStorage implements DestinationStorage {
       await _secureStorage.delete(key: _streamKeySecretKey(platform));
     }
 
+    var resolvedUrl = (savedUrl != null && savedUrl.trim().isNotEmpty)
+        ? savedUrl.trim()
+        : platform.defaultServerUrl;
+
+    // Migra URL antiga do YouTube sem porta :443 para o endpoint RTMPS oficial com :443.
+    if (platform == StreamPlatform.youtube &&
+        resolvedUrl.toLowerCase() == 'rtmps://a.rtmps.youtube.com/live2') {
+      resolvedUrl = platform.defaultServerUrl;
+    }
+
     return StreamDestination(
       id: platform.id,
       platform: platform,
-      serverUrl: (savedUrl != null && savedUrl.trim().isNotEmpty)
-          ? savedUrl
-          : platform.defaultServerUrl,
+      serverUrl: resolvedUrl,
       streamKey: savedKey,
     );
   }

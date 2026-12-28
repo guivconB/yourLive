@@ -180,22 +180,13 @@ final class LiveController extends ChangeNotifier {
     _lastDisplayRotationDegrees = displayRotationDegrees;
 
     if (isLiveOrConnecting) {
-      // Durante a live, apenas atualizamos a compensação de rotação dos sensores
-      // sem alterar a resolução do encoder H.264 (evita derrubar o RTMP).
-      _geometryDebounce?.cancel();
-      _geometryDebounce = Timer(const Duration(milliseconds: 220), () {
-        if (_disposed) return;
-        _configurePreviewInternal(
-          preferredMode: _cameraMode,
-          isLandscape: _previewWidth >= _previewHeight,
-          displayRotationDegrees: _lastDisplayRotationDegrees,
-        );
-      });
+      // Durante a live, o compositor OpenGL já lê a rotação do display a cada frame
+      // sem precisar recriar a superfície EGL de preview (evita piscada/queda de FPS).
       return;
     }
 
     _geometryDebounce?.cancel();
-    _geometryDebounce = Timer(const Duration(milliseconds: 250), () {
+    _geometryDebounce = Timer(const Duration(milliseconds: 160), () {
       if (_disposed || isLiveOrConnecting) return;
       _configurePreviewInternal(
         preferredMode: _cameraMode,
@@ -429,11 +420,23 @@ final class LiveController extends ChangeNotifier {
     _safeNotify();
 
     try {
+      // Se o usuário girou o aparelho e tocou em "Iniciar Live" antes do debounce terminar,
+      // garante que o preview e a resolução do encoder estejam alinhados com a orientação atual.
+      if (_geometryDebounce?.isActive == true ||
+          (_previewWidth >= _previewHeight) != _lastKnownLandscape) {
+        _geometryDebounce?.cancel();
+        await _configurePreviewInternal(
+          preferredMode: _cameraMode,
+          isLandscape: _lastKnownLandscape,
+          displayRotationDegrees: _lastDisplayRotationDegrees,
+        );
+      }
+
       await _engine.setKeepScreenOn(true);
       await _engine.startBroadcast(
         destinations: [dest],
         config: _streamConfig,
-        isLandscape: _previewWidth >= _previewHeight,
+        isLandscape: _lastKnownLandscape,
         displayRotationDegrees: _lastDisplayRotationDegrees,
       );
       return null;
@@ -509,6 +512,7 @@ final class LiveController extends ChangeNotifier {
         _stopLiveClock();
         if (_phase == BroadcastPhase.previewReady) {
           _currentBitrateKbps = 0;
+          _errorMessage = null;
         }
       }
     }
@@ -531,7 +535,8 @@ final class LiveController extends ChangeNotifier {
           : event.effectiveCaptureNote;
     }
     if (event.message != null && event.message!.isNotEmpty) {
-      if (_phase == BroadcastPhase.error) {
+      if (_phase == BroadcastPhase.error ||
+          _phase == BroadcastPhase.reconnecting) {
         _errorMessage = event.message;
       }
     }
