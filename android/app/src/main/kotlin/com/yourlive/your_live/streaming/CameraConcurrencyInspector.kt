@@ -7,7 +7,6 @@ import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.util.Range
 import android.util.Size
-import kotlin.math.abs
 
 data class CameraHardwareProfile(
     val hasBackCamera: Boolean,
@@ -188,20 +187,12 @@ object CameraConcurrencyInspector {
         val sizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         if (sizes.isEmpty()) return Size(targetLong, targetShort)
 
-        // Match exato
-        sizes.firstOrNull { it.width == targetLong && it.height == targetShort }?.let { return it }
-
-        val targetRatio = targetLong.toFloat() / targetShort.toFloat()
-        val targetPixels = targetLong * targetShort
-
-        // Prioriza mesmo aspect ratio (16:9) sem ultrapassar excessivamente os pixels pedidos
-        return sizes.minByOrNull { candidate ->
-            val ratio = candidate.width.toFloat() / candidate.height.toFloat()
-            val ratioPenalty = abs(ratio - targetRatio) * 1_000_000f
-            val pixelDiff = abs((candidate.width * candidate.height) - targetPixels).toFloat()
-            val oversizePenalty = if (candidate.width > targetLong * 1.25f) 500_000f else 0f
-            ratioPenalty + pixelDiff + oversizePenalty
-        } ?: Size(targetLong, targetShort)
+        val (bestW, bestH) = StreamingPureMath.pickBestDimensions(
+            candidates = sizes.map { it.width to it.height },
+            targetLong = targetLong,
+            targetShort = targetShort,
+        )
+        return Size(bestW, bestH)
     }
 
     fun pickBestFpsRange(
@@ -215,18 +206,11 @@ object CameraConcurrencyInspector {
             ?.toList().orEmpty()
         if (ranges.isEmpty()) return Range(desiredFps, desiredFps)
 
-        // 1. Tenta range fixo exato [60, 60] ou [30, 30] para cadência estável de live
-        ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }?.let { return it }
-        // 2. Tenta range cujo topo é o desiredFps com maior piso possível (evita queda brusca em pouca luz)
-        val matchingUpper = ranges.filter { it.upper == desiredFps }.maxByOrNull { it.lower }
-        if (matchingUpper != null) return matchingUpper
-
-        // 3. Fallback para o range mais próximo <= desiredFps ou 30fps
-        return ranges
-            .filter { it.upper <= desiredFps }
-            .maxByOrNull { it.upper * 100 + it.lower }
-            ?: ranges.maxByOrNull { it.upper }
-            ?: Range(30, 30)
+        val (bestLower, bestUpper) = StreamingPureMath.pickBestFpsBounds(
+            ranges = ranges.map { it.lower to it.upper },
+            desiredFps = desiredFps,
+        )
+        return Range(bestLower, bestUpper)
     }
 
     fun getSensorOrientation(manager: CameraManager, cameraId: String): Int {

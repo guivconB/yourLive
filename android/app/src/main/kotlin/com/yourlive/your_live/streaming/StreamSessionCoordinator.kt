@@ -9,6 +9,10 @@ import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.library.generic.GenericStream
 import io.flutter.view.TextureRegistry
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 /**
  * Coordenador singleton de sessão de vídeo/áudio e transmissão RTMP/RTMPS.
@@ -21,30 +25,81 @@ object StreamSessionCoordinator : ConnectChecker {
     private const val SOCKET_TIMEOUT_MS = 15_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val sessionLock = Any()
 
+    // Executor single-thread gerenciado para serializar startStream, reTry e stopStream/release
+    private val streamExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StreamSessionWorker").apply { isDaemon = true }
+    }
+
+    @Volatile
     private var appContext: Context? = null
-    private var hardwareProfile: CameraHardwareProfile? = null
-    private var compositor: DualCameraGlCompositor? = null
-    private var flutterTextureEntry: TextureRegistry.SurfaceTextureEntry? = null
 
+    @Volatile
+    private var hardwareProfile: CameraHardwareProfile? = null
+
+    @Volatile
+    private var compositor: DualCameraGlCompositor? = null
+
+    @Volatile
+    private var flutterSurfaceProducer: TextureRegistry.SurfaceProducer? = null
+
+    @Volatile
     private var genericStream: GenericStream? = null
+
+    @Volatile
     private var microphoneSource: MicrophoneSource? = null
+
+    @Volatile
     private var videoSource: CompositorVideoSource? = null
 
+    @Volatile
     private var eventSinkCallback: ((Map<String, Any?>) -> Unit)? = null
+
+    @Volatile
     private var broadcastStateListener: ((isLive: Boolean, isLandscape: Boolean) -> Unit)? = null
 
+    @Volatile
     private var activeDisplayId = Display.DEFAULT_DISPLAY
+
+    @Volatile
     private var currentWidth = 1280
+
+    @Volatile
     private var currentHeight = 720
+
+    @Volatile
     private var currentFps = 30
+
+    @Volatile
     private var currentPlatformLabel = "RTMP"
+
+    @Volatile
     private var activeEndpointUrl: String? = null
+
+    @Volatile
     private var isMuted = false
+
+    @Volatile
     private var userStopping = false
+
+    @Volatile
     private var reconnectAttempt = 0
+
+    @Volatile
     private var isBroadcastActive = false
+
+    @Volatile
     private var activeBroadcastLandscape = true
+
+    @Volatile
+    private var sessionGeneration = 0L
+
+    fun isBroadcastSessionActive(): Boolean {
+        synchronized(sessionLock) {
+            return isBroadcastActive && !userStopping
+        }
+    }
 
     fun setEventListener(listener: ((Map<String, Any?>) -> Unit)?) {
         eventSinkCallback = listener
@@ -52,7 +107,10 @@ object StreamSessionCoordinator : ConnectChecker {
 
     fun setBroadcastStateListener(listener: ((isLive: Boolean, isLandscape: Boolean) -> Unit)?) {
         broadcastStateListener = listener
-        listener?.invoke(isBroadcastActive, activeBroadcastLandscape)
+        val (live, landscape) = synchronized(sessionLock) {
+            isBroadcastActive to activeBroadcastLandscape
+        }
+        listener?.invoke(live, landscape)
     }
 
     fun updateDisplayInfo(displayId: Int) {
@@ -72,37 +130,58 @@ object StreamSessionCoordinator : ConnectChecker {
         val appCtx = context.applicationContext
         appContext = appCtx
 
-        val profile = hardwareProfile ?: CameraConcurrencyInspector.inspect(appCtx).also {
-            hardwareProfile = it
+        val profile: CameraHardwareProfile
+        val producer: TextureRegistry.SurfaceProducer
+        val comp: DualCameraGlCompositor
+
+        synchronized(sessionLock) {
+            profile = hardwareProfile ?: CameraConcurrencyInspector.inspect(appCtx).also {
+                hardwareProfile = it
+            }
+
+            producer = flutterSurfaceProducer ?: textureRegistry.createSurfaceProducer().also { created ->
+                created.setCallback(object : TextureRegistry.SurfaceProducer.Callback {
+                    override fun onSurfaceAvailable() {
+                        val surf = runCatching { created.surface }.getOrNull()
+                        if (surf != null && surf.isValid) {
+                            compositor?.attachPreviewSurface(surf)
+                        }
+                    }
+
+                    override fun onSurfaceCleanup() {
+                        compositor?.detachPreviewSurface()
+                    }
+                })
+                flutterSurfaceProducer = created
+            }
+
+            comp = compositor ?: DualCameraGlCompositor(
+                appContext = appCtx,
+                profile = profile,
+                onCameraWarning = { resolvedMode, warning ->
+                    emitEvent(
+                        mapOf(
+                            "type" to "hardware_warning",
+                            "effectiveCaptureNote" to (warning ?: ""),
+                            "activeCameraMode" to resolvedMode,
+                        ),
+                    )
+                },
+            ).also {
+                it.updateDisplayInfo(activeDisplayId)
+                compositor = it
+            }
+
+            currentWidth = width
+            currentHeight = height
+            currentFps = fps
         }
 
-        val entry = flutterTextureEntry ?: textureRegistry.createSurfaceTexture().also {
-            flutterTextureEntry = it
-        }
-
-        val comp = compositor ?: DualCameraGlCompositor(
-            appContext = appCtx,
-            profile = profile,
-            onCameraWarning = { warning ->
-                emitEvent(
-                    mapOf(
-                        "type" to "hardware_warning",
-                        "effectiveCaptureNote" to (warning ?: ""),
-                        "activeCameraMode" to "back",
-                    ),
-                )
-            },
-        ).also {
-            it.updateDisplayInfo(activeDisplayId)
-            compositor = it
-        }
-
-        currentWidth = width
-        currentHeight = height
-        currentFps = fps
+        producer.setSize(width, height)
+        val previewSurface = producer.surface
 
         val (resolvedMode, captureNote) = comp.startOrReconfigure(
-            flutterPreviewTexture = entry.surfaceTexture(),
+            flutterPreviewSurface = previewSurface,
             width = width,
             height = height,
             fps = fps,
@@ -111,7 +190,7 @@ object StreamSessionCoordinator : ConnectChecker {
         )
 
         return mapOf(
-            "textureId" to entry.id(),
+            "textureId" to producer.id(),
             "capabilities" to profile.toMap(),
             "activeMode" to resolvedMode,
             "previewWidth" to width,
@@ -133,77 +212,126 @@ object StreamSessionCoordinator : ConnectChecker {
         stereo: Boolean,
     ) {
         val appCtx = context.applicationContext
-        appContext = appCtx
-        currentPlatformLabel = platformLabel
-        activeEndpointUrl = url
-        userStopping = false
-        reconnectAttempt = 0
+        val previousStream: GenericStream?
+        val stream: GenericStream
+        val generation: Long
+        val mutedSnapshot: Boolean
 
-        // 1. Inicia Foreground Service (camera|microphone) enquanto o app está visível (regra WIU API 37)
+        val mic = MicrophoneSource()
+        val vid = CompositorVideoSource { compositor }
+        val candidateStream = GenericStream(appCtx, this, vid, mic)
+        candidateStream.getStreamClient().setReTries(MAX_RECONNECT_ATTEMPTS)
+        candidateStream.getStreamClient().setSocketTimeout(SOCKET_TIMEOUT_MS)
+
+        val audioOk = candidateStream.prepareAudio(audioSampleRate, stereo, audioBitrateBps)
+        // rotation = 0; CompositorVideoSource.getOrientationConfig() informa cameraOrientation = 0
+        // e isPortrait = (height > width) para evitar rotação extra de 270° e estiramento no RootEncoder.
+        val videoOk = candidateStream.prepareVideo(width, height, videoBitrateBps, fps, 2, 0)
+
+        if (!audioOk || !videoOk) {
+            runCatching { candidateStream.release() }
+            throw IllegalStateException("Hardware MediaCodec recusou os parâmetros H.264/AAC solicitados.")
+        }
+
+        synchronized(sessionLock) {
+            appContext = appCtx
+            sessionGeneration += 1L
+            generation = sessionGeneration
+            previousStream = detachStreamRefsLocked()
+
+            currentPlatformLabel = platformLabel
+            activeEndpointUrl = url
+            userStopping = false
+            reconnectAttempt = 0
+            isBroadcastActive = true
+            activeBroadcastLandscape = width >= height
+            mutedSnapshot = isMuted
+
+            if (mutedSnapshot) {
+                mic.mute()
+            } else {
+                mic.unMute()
+            }
+
+            microphoneSource = mic
+            videoSource = vid
+            genericStream = candidateStream
+            stream = candidateStream
+        }
+
+        // 1. Inicia Foreground Service (camera|microphone) em contexto visível (regra WIU API 37)
+        // após isBroadcastActive = true para evitar encerramento prematuro em onStartCommand.
         StreamingForegroundService.startOrUpdate(
             appCtx,
             platformLabel,
             "Conectando ao servidor...",
         )
 
-        // 2. Recria instância limpa do GenericStream acoplada ao CompositorVideoSource e MicrophoneSource
-        stopGenericStreamOnly()
-
-        val mic = MicrophoneSource()
-        val vid = CompositorVideoSource { compositor }
-        val stream = GenericStream(appCtx, this, vid, mic)
-        stream.getStreamClient().setReTries(MAX_RECONNECT_ATTEMPTS)
-        stream.getStreamClient().setSocketTimeout(SOCKET_TIMEOUT_MS)
-
-        val audioOk = stream.prepareAudio(audioSampleRate, stereo, audioBitrateBps)
-        // rotation = 0; CompositorVideoSource.getOrientationConfig() informa cameraOrientation = 0
-        // e isPortrait = (height > width) para evitar rotação extra de 270° e estiramento no RootEncoder.
-        val videoOk = stream.prepareVideo(width, height, videoBitrateBps, fps, 2, 0)
-
-        if (!audioOk || !videoOk) {
-            StreamingForegroundService.stop(appCtx)
-            throw IllegalStateException("Hardware MediaCodec recusou os parâmetros H.264/AAC solicitados.")
-        }
-
-        if (isMuted) {
-            mic.mute()
-        } else {
-            mic.unMute()
-        }
-
-        microphoneSource = mic
-        videoSource = vid
-        genericStream = stream
-        notifyBroadcastState(isLive = true, isLandscape = width >= height)
+        dispatchBroadcastStateCallback(isLive = true, isLandscape = width >= height)
 
         emitEvent(
             mapOf(
                 "type" to "status",
                 "phase" to "connecting",
-                "isMuted" to isMuted,
+                "isMuted" to mutedSnapshot,
             ),
         )
 
-        // Dispara conexão TCP/TLS (RTMP ou RTMPS na porta 443 como Kick/YouTube/Twitch) em background
-        Thread {
+        // 2. Serializa parada de qualquer sessão anterior e início TCP/TLS da sessão atual no executor único
+        streamExecutor.execute {
+            releaseStreamInstance(previousStream, detachEncoder = previousStream != null)
+
+            val shouldStart = synchronized(sessionLock) {
+                !userStopping && sessionGeneration == generation && genericStream === stream
+            }
+            if (!shouldStart) {
+                releaseStreamInstance(stream, detachEncoder = true)
+                return@execute
+            }
+
             runCatching {
                 stream.startStream(url)
             }.onFailure { err ->
                 Log.e(TAG, "startStream failed", err)
                 onConnectionFailed(err.message ?: "Erro ao iniciar socket RTMP/RTMPS")
             }
-        }.start()
+        }
     }
 
     fun stopBroadcast() {
-        userStopping = true
-        reconnectAttempt = 0
-        activeEndpointUrl = null
-        mainHandler.removeCallbacksAndMessages(null)
+        stopBroadcastInternal(awaitTeardown = false)
+    }
 
-        stopGenericStreamOnly()
-        notifyBroadcastState(isLive = false, isLandscape = currentWidth >= currentHeight)
-        appContext?.let { StreamingForegroundService.stop(it) }
+    fun stopBroadcastFromNotification() {
+        stopBroadcastInternal(awaitTeardown = false)
+    }
+
+    private fun stopBroadcastInternal(awaitTeardown: Boolean) {
+        val streamToStop: GenericStream?
+        val landscapeSnapshot: Boolean
+        val ctx: Context?
+
+        synchronized(sessionLock) {
+            sessionGeneration += 1L
+            userStopping = true
+            isBroadcastActive = false
+            reconnectAttempt = 0
+            activeEndpointUrl = null
+            landscapeSnapshot = currentWidth >= currentHeight
+            ctx = appContext
+            streamToStop = detachStreamRefsLocked()
+        }
+
+        mainHandler.removeCallbacksAndMessages(null)
+        dispatchBroadcastStateCallback(isLive = false, isLandscape = landscapeSnapshot)
+        ctx?.let { StreamingForegroundService.stop(it) }
+
+        val teardownFuture: Future<*> = streamExecutor.submit {
+            releaseStreamInstance(streamToStop, detachEncoder = true)
+        }
+        if (awaitTeardown) {
+            runCatching { teardownFuture.get(3, TimeUnit.SECONDS) }
+        }
 
         emitEvent(
             mapOf(
@@ -214,31 +342,39 @@ object StreamSessionCoordinator : ConnectChecker {
         )
     }
 
-    fun stopBroadcastFromNotification() {
-        stopBroadcast()
-    }
-
-    private fun stopGenericStreamOnly() {
+    private fun detachStreamRefsLocked(): GenericStream? {
         val stream = genericStream
         genericStream = null
         microphoneSource = null
         videoSource = null
+        return stream
+    }
+
+    private fun releaseStreamInstance(stream: GenericStream?, detachEncoder: Boolean) {
         if (stream != null) {
             runCatching {
                 if (stream.isStreaming) {
                     stream.stopStream()
                 }
+            }
+            runCatching {
                 stream.release()
             }
         }
-        compositor?.detachEncoderSurface()
+        if (detachEncoder) {
+            compositor?.detachEncoderSurface()
+        }
     }
 
     fun setCameraMode(mode: String): String {
-        val applied = compositor?.setCameraMode(mode) ?: mode
+        val comp = compositor
+        val applied = comp?.setCameraMode(mode) ?: mode
         val profile = hardwareProfile
+        val w = currentWidth
+        val h = currentHeight
+        val fps = currentFps
         val note = if (applied == "dual" && profile != null &&
-            (currentWidth > 1280 || currentHeight > 1280 || currentFps > profile.maxConcurrentFps)
+            (w > 1280 || h > 1280 || fps > profile.maxConcurrentFps)
         ) {
             "Modo Dual Camera ativo: sensores operando em ${profile.maxConcurrentWidth}x${profile.maxConcurrentHeight}@${profile.maxConcurrentFps}fps com upscale OpenGL."
         } else {
@@ -259,22 +395,25 @@ object StreamSessionCoordinator : ConnectChecker {
     }
 
     fun setMicrophoneMuted(muted: Boolean) {
-        isMuted = muted
-        val mic = microphoneSource
+        val mic = synchronized(sessionLock) {
+            isMuted = muted
+            microphoneSource
+        }
         if (mic != null) {
             if (muted) mic.mute() else mic.unMute()
         }
         emitEvent(
             mapOf(
                 "type" to "audio",
-                "isMuted" to isMuted,
+                "isMuted" to muted,
             ),
         )
     }
 
     fun updateVideoBitrate(videoBitrateBps: Int) {
+        val stream = genericStream ?: return
         runCatching {
-            genericStream?.setVideoBitrateOnFly(videoBitrateBps)
+            stream.setVideoBitrateOnFly(videoBitrateBps)
         }
     }
 
@@ -283,11 +422,22 @@ object StreamSessionCoordinator : ConnectChecker {
     }
 
     fun disposeAll() {
-        stopBroadcast()
-        compositor?.releaseAll()
-        compositor = null
-        runCatching { flutterTextureEntry?.release() }
-        flutterTextureEntry = null
+        stopBroadcastInternal(awaitTeardown = true)
+
+        val compToRelease: DualCameraGlCompositor?
+        val producerToRelease: TextureRegistry.SurfaceProducer?
+        synchronized(sessionLock) {
+            compToRelease = compositor
+            compositor = null
+            producerToRelease = flutterSurfaceProducer
+            flutterSurfaceProducer = null
+        }
+
+        compToRelease?.releaseAll()
+        runCatching {
+            producerToRelease?.setCallback(null)
+            producerToRelease?.release()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -295,6 +445,7 @@ object StreamSessionCoordinator : ConnectChecker {
     // -------------------------------------------------------------------------
 
     override fun onConnectionStarted(url: String) {
+        if (!isBroadcastSessionActive()) return
         emitEvent(
             mapOf(
                 "type" to "status",
@@ -304,11 +455,20 @@ object StreamSessionCoordinator : ConnectChecker {
     }
 
     override fun onConnectionSuccess() {
-        reconnectAttempt = 0
-        appContext?.let {
+        val (shouldEmit, ctx, platform) = synchronized(sessionLock) {
+            if (userStopping || !isBroadcastActive) {
+                Triple(false, null, "")
+            } else {
+                reconnectAttempt = 0
+                Triple(true, appContext, currentPlatformLabel)
+            }
+        }
+        if (!shouldEmit) return
+
+        ctx?.let {
             StreamingForegroundService.startOrUpdate(
                 it,
-                currentPlatformLabel,
+                platform,
                 "Ao Vivo • Câmera e microfone protegidos",
             )
         }
@@ -322,6 +482,7 @@ object StreamSessionCoordinator : ConnectChecker {
     }
 
     override fun onNewBitrate(bitrate: Long) {
+        if (!isBroadcastSessionActive()) return
         emitEvent(
             mapOf(
                 "type" to "bitrate",
@@ -331,45 +492,74 @@ object StreamSessionCoordinator : ConnectChecker {
     }
 
     override fun onConnectionFailed(reason: String) {
-        if (userStopping) return
+        val safeReason: String
+        val streamSnapshot: GenericStream?
+        val generationSnapshot: Long
+        val attemptNumber: Int
+        val delayMs: Long
+        val retryUrl: String?
+        val ctx: Context?
+        val platform: String
 
-        val safeReason = sanitizeErrorReason(reason)
-        Log.w(TAG, "RTMP/RTMPS connection failed (attempt=$reconnectAttempt): $safeReason")
+        synchronized(sessionLock) {
+            if (userStopping || !isBroadcastActive) return
+            safeReason = StreamingPureMath.sanitizeErrorReason(reason, activeEndpointUrl)
+            streamSnapshot = genericStream
+            generationSnapshot = sessionGeneration
+            ctx = appContext
+            platform = currentPlatformLabel
+            retryUrl = activeEndpointUrl
 
-        val stream = genericStream
-        if (stream != null && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
-            reconnectAttempt += 1
-            val delayMs = (2000L * reconnectAttempt).coerceAtMost(12_000L)
-            appContext?.let {
+            if (streamSnapshot != null && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+                reconnectAttempt += 1
+                attemptNumber = reconnectAttempt
+                delayMs = (2000L * attemptNumber).coerceAtMost(12_000L)
+            } else {
+                attemptNumber = -1
+                delayMs = 0L
+            }
+        }
+
+        Log.w(TAG, "RTMP/RTMPS connection failed (attempt=$attemptNumber): $safeReason")
+
+        if (streamSnapshot != null && attemptNumber > 0) {
+            ctx?.let {
                 StreamingForegroundService.startOrUpdate(
                     it,
-                    currentPlatformLabel,
-                    "Reconectando (tentativa $reconnectAttempt/$MAX_RECONNECT_ATTEMPTS)...",
+                    platform,
+                    "Reconectando (tentativa $attemptNumber/$MAX_RECONNECT_ATTEMPTS)...",
                 )
             }
             emitEvent(
                 mapOf(
                     "type" to "status",
                     "phase" to "reconnecting",
-                    "reconnectAttempt" to reconnectAttempt,
-                    "message" to "Reconectando ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS): $safeReason",
+                    "reconnectAttempt" to attemptNumber,
+                    "message" to "Reconectando ($attemptNumber/$MAX_RECONNECT_ATTEMPTS): $safeReason",
                 ),
             )
 
-            val retryUrl = activeEndpointUrl
-            Thread {
+            streamExecutor.execute {
+                val stillValid = synchronized(sessionLock) {
+                    !userStopping &&
+                        isBroadcastActive &&
+                        sessionGeneration == generationSnapshot &&
+                        genericStream === streamSnapshot
+                }
+                if (!stillValid) return@execute
+
                 val retrying = runCatching {
-                    stream.getStreamClient().reTry(delayMs, reason, retryUrl)
+                    streamSnapshot.getStreamClient().reTry(delayMs, reason, retryUrl)
                 }.getOrDefault(false)
 
-                if (!retrying && !userStopping) {
-                    handleTerminalFailure(reason)
+                if (!retrying) {
+                    handleTerminalFailure(reason, expectedGeneration = generationSnapshot)
                 }
-            }.start()
+            }
             return
         }
 
-        handleTerminalFailure(reason)
+        handleTerminalFailure(reason, expectedGeneration = generationSnapshot)
     }
 
     override fun onDisconnect() {
@@ -385,10 +575,28 @@ object StreamSessionCoordinator : ConnectChecker {
     }
 
     override fun onAuthError() {
-        userStopping = true
-        stopGenericStreamOnly()
-        notifyBroadcastState(isLive = false, isLandscape = currentWidth >= currentHeight)
-        appContext?.let { StreamingForegroundService.stop(it) }
+        val streamToStop: GenericStream?
+        val landscapeSnapshot: Boolean
+        val ctx: Context?
+
+        synchronized(sessionLock) {
+            if (userStopping && !isBroadcastActive) return
+            sessionGeneration += 1L
+            userStopping = true
+            isBroadcastActive = false
+            reconnectAttempt = 0
+            activeEndpointUrl = null
+            landscapeSnapshot = currentWidth >= currentHeight
+            ctx = appContext
+            streamToStop = detachStreamRefsLocked()
+        }
+
+        dispatchBroadcastStateCallback(isLive = false, isLandscape = landscapeSnapshot)
+        ctx?.let { StreamingForegroundService.stop(it) }
+        streamExecutor.execute {
+            releaseStreamInstance(streamToStop, detachEncoder = true)
+        }
+
         emitEvent(
             mapOf(
                 "type" to "status",
@@ -402,12 +610,33 @@ object StreamSessionCoordinator : ConnectChecker {
         // Autenticação RTMP aceita
     }
 
-    private fun handleTerminalFailure(rawReason: String) {
-        val safeReason = sanitizeErrorReason(rawReason)
-        userStopping = true
-        stopGenericStreamOnly()
-        notifyBroadcastState(isLive = false, isLandscape = currentWidth >= currentHeight)
-        appContext?.let { StreamingForegroundService.stop(it) }
+    private fun handleTerminalFailure(rawReason: String, expectedGeneration: Long) {
+        val safeReason: String
+        val streamToStop: GenericStream?
+        val landscapeSnapshot: Boolean
+        val ctx: Context?
+
+        synchronized(sessionLock) {
+            if (userStopping || !isBroadcastActive || sessionGeneration != expectedGeneration) {
+                return
+            }
+            safeReason = StreamingPureMath.sanitizeErrorReason(rawReason, activeEndpointUrl)
+            sessionGeneration += 1L
+            userStopping = true
+            isBroadcastActive = false
+            reconnectAttempt = 0
+            activeEndpointUrl = null
+            landscapeSnapshot = currentWidth >= currentHeight
+            ctx = appContext
+            streamToStop = detachStreamRefsLocked()
+        }
+
+        dispatchBroadcastStateCallback(isLive = false, isLandscape = landscapeSnapshot)
+        ctx?.let { StreamingForegroundService.stop(it) }
+        streamExecutor.execute {
+            releaseStreamInstance(streamToStop, detachEncoder = true)
+        }
+
         emitEvent(
             mapOf(
                 "type" to "status",
@@ -417,31 +646,10 @@ object StreamSessionCoordinator : ConnectChecker {
         )
     }
 
-    private fun notifyBroadcastState(isLive: Boolean, isLandscape: Boolean) {
-        isBroadcastActive = isLive
-        activeBroadcastLandscape = isLandscape
+    private fun dispatchBroadcastStateCallback(isLive: Boolean, isLandscape: Boolean) {
         mainHandler.post {
             broadcastStateListener?.invoke(isLive, isLandscape)
         }
-    }
-
-    /**
-     * Remove qualquer possível trecho da URL/Stream Key de mensagens de exceção de rede.
-     */
-    private fun sanitizeErrorReason(raw: String): String {
-        var cleaned = raw
-        val endpoint = activeEndpointUrl
-        if (!endpoint.isNullOrBlank()) {
-            cleaned = cleaned.replace(endpoint, "[endpoint-protegido]")
-            val lastSlash = endpoint.lastIndexOf('/')
-            if (lastSlash > 8 && lastSlash + 1 < endpoint.length) {
-                val secretPart = endpoint.substring(lastSlash + 1)
-                if (secretPart.length >= 4) {
-                    cleaned = cleaned.replace(secretPart, "***")
-                }
-            }
-        }
-        return cleaned.take(160)
     }
 
     private fun emitEvent(payload: Map<String, Any?>) {

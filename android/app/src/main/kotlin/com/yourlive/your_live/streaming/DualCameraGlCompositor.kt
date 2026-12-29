@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
-import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -23,6 +22,7 @@ import android.opengl.Matrix
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -47,18 +47,18 @@ data class PipRenderState(
  * Compositor OpenGL ES 2.0 + EGL14 em tempo real para Dual Camera (PiP) e Single Camera (Hot-Swap).
  *
  * Renderiza simultaneamente (com um único passe de textura OES por câmera):
- * 1. `previewSurface` -> GPU Texture do Flutter (desativada automaticamente em background/tela bloqueada).
+ * 1. `previewSurface` -> `TextureRegistry.SurfaceProducer` do Flutter (compatível com Impeller/Vulkan).
  * 2. `encoderSurface` -> `VideoSource` do `RootEncoder` (único encoder H.264 `MediaCodec`, ativo 24/7 no ForegroundService).
  *
  * Benefícios críticos:
  * - Inverter Fundo <-> PiP leva 0ms (troca de ponteiro de textura no shader, sem reabrir câmeras).
- * - Hot-swap Dual <-> Traseira <-> Frontal não interrompe o clock de frames entregues ao H.264 / RTMP.
+ * - Hot-swap Dual <-> Traseira <-> Frontal preserva sessões compatíveis e não interrompe o clock H.264 / RTMP.
  * - Bordas arredondadas anti-aliased via SDF diretamente no fragment shader da janela PiP.
  */
 class DualCameraGlCompositor(
     private val appContext: Context,
     private val profile: CameraHardwareProfile,
-    private val onCameraWarning: (String?) -> Unit,
+    private val onCameraWarning: (resolvedMode: String, warning: String?) -> Unit,
 ) {
     companion object {
         private const val TAG = "DualCamGlCompositor"
@@ -166,14 +166,16 @@ class DualCameraGlCompositor(
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
 
+    // Nota: previewSurface pertence ao Flutter TextureRegistry.SurfaceProducer (não chamar .release() aqui)
     private var previewSurface: Surface? = null
     private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
+    // encoderSurface é instanciada localmente a partir da SurfaceTexture do RootEncoder
     private var encoderSurface: Surface? = null
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     private var shaderProgram = 0
-    private var quadBuffer: FloatBuffer = ByteBuffer
+    private val quadBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(FULL_QUAD_COORDS.size * 4)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
@@ -183,15 +185,15 @@ class DualCameraGlCompositor(
         }
 
     // Locations do shader
-    private var aPositionLoc = 0
-    private var aTexCoordLoc = 0
-    private var uSTMatrixLoc = 0
-    private var uCropScaleLoc = 0
-    private var uDisplayRotationLoc = 0
-    private var uExtraMirrorXLoc = 0
-    private var uIsPipLoc = 0
-    private var uQuadSizePxLoc = 0
-    private var sTextureLoc = 0
+    private var aPositionLoc = -1
+    private var aTexCoordLoc = -1
+    private var uSTMatrixLoc = -1
+    private var uCropScaleLoc = -1
+    private var uDisplayRotationLoc = -1
+    private var uExtraMirrorXLoc = -1
+    private var uIsPipLoc = -1
+    private var uQuadSizePxLoc = -1
+    private var sTextureLoc = -1
 
     // Canais de textura OES para câmera traseira e frontal
     private var backTexId = 0
@@ -204,21 +206,37 @@ class DualCameraGlCompositor(
     private val frontStMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private var backHasFirstFrame = false
     private var frontHasFirstFrame = false
+
+    @Volatile
     private var backFramePending = false
+
+    @Volatile
     private var frontFramePending = false
 
-    // Sessões Camera2
+    @Volatile
+    private var pipDirty = true
+
+    @Volatile
+    private var previewNeedsRedraw = true
+
+    private var lastRenderedDisplayRotDeg = -1
+
+    // Sessões Camera2 + especificação ativa (evita reabrir câmera quando parâmetros já coincidem)
     private var backDevice: CameraDevice? = null
     private var backSession: CameraCaptureSession? = null
     private var backBufferSize = Size(1280, 720)
     private var backSensorOrientation = 90
     private var backOpening = false
+    private var backOpenedSpec: CameraSessionSpec? = null
 
     private var frontDevice: CameraDevice? = null
     private var frontSession: CameraCaptureSession? = null
     private var frontBufferSize = Size(1280, 720)
     private var frontSensorOrientation = 270
     private var frontOpening = false
+    private var frontOpenedSpec: CameraSessionSpec? = null
+
+    private var disconnectedBySystem = false
 
     // Parâmetros de saída e composição
     @Volatile
@@ -239,10 +257,6 @@ class DualCameraGlCompositor(
     @Volatile
     private var activeDisplayId = Display.DEFAULT_DISPLAY
 
-    private var lastConfiguredLongSide = 0
-    private var lastConfiguredShortSide = 0
-    private var lastConfiguredFps = 0
-
     @Volatile
     private var activeMode: String = if (profile.supportsConcurrentCameras) "dual" else "back"
 
@@ -255,20 +269,44 @@ class DualCameraGlCompositor(
     @Volatile
     private var running = false
 
+    private var nextFrameDeadlineNs = 0L
+
     private val renderTick = object : Runnable {
         override fun run() {
             if (!running) return
-            val startNs = System.nanoTime()
-            renderFrameOnGlThread()
-            val intervalMs = (1000L / targetFps.coerceIn(15, 60)).coerceAtLeast(16L)
-            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-            val delayMs = (intervalMs - elapsedMs).coerceAtLeast(4L)
-            glHandler?.postDelayed(this, delayMs)
+
+            val currentRotDeg = currentDisplayRotationDegrees()
+            val rotChanged = currentRotDeg != lastRenderedDisplayRotDeg
+            val hasVisualUpdate =
+                backFramePending || frontFramePending || pipDirty || previewNeedsRedraw || rotChanged
+            val canPreview = !appInBackground && previewEglSurface != EGL14.EGL_NO_SURFACE
+            val hasEncoder = encoderEglSurface != EGL14.EGL_NO_SURFACE
+
+            val shouldRenderPreview = canPreview && hasVisualUpdate
+            // Durante live ativa, mantém cadência estável no encoder H.264 mesmo em quadros estáticos/hot-swap
+            val shouldRenderEncoder = hasEncoder
+
+            if (shouldRenderPreview || shouldRenderEncoder) {
+                renderFrameOnGlThread(
+                    renderPreview = shouldRenderPreview,
+                    renderEncoder = shouldRenderEncoder,
+                    displayRotDeg = currentRotDeg,
+                )
+            }
+
+            val intervalNs = 1_000_000_000L / targetFps.coerceIn(15, 60)
+            val schedule = StreamingPureMath.computeNextFrameSchedule(
+                nowNs = System.nanoTime(),
+                previousDeadlineNs = nextFrameDeadlineNs,
+                frameIntervalNs = intervalNs,
+            )
+            nextFrameDeadlineNs = schedule.nextDeadlineNs
+            glHandler?.postDelayed(this, schedule.delayMs)
         }
     }
 
     fun startOrReconfigure(
-        flutterPreviewTexture: SurfaceTexture,
+        flutterPreviewSurface: Surface,
         width: Int,
         height: Int,
         fps: Int,
@@ -283,84 +321,85 @@ class DualCameraGlCompositor(
             else -> if (profile.hasBackCamera) "back" else "front"
         }
 
-        val captureNote = if (resolvedMode == "dual" && (width > 1280 || height > 1280 || fps > profile.maxConcurrentFps)) {
-            "Modo Dual Camera ativo: sensores operando em ${profile.maxConcurrentWidth}x${profile.maxConcurrentHeight}@${profile.maxConcurrentFps}fps (limite térmico simultâneo Camera2) com upscale OpenGL."
-        } else {
-            null
-        }
+        val captureNote = computeDualCaptureNote(resolvedMode, width, height, fps)
 
-        val latch = CountDownLatch(1)
-        glHandler?.post {
-            val newLongSide = maxOf(width, height)
-            val newShortSide = minOf(width, height)
-            val captureFormatChanged =
-                lastConfiguredLongSide != 0 &&
-                    (newLongSide != lastConfiguredLongSide ||
-                        newShortSide != lastConfiguredShortSide ||
-                        fps != lastConfiguredFps)
-
+        runOnGlThreadSync(timeoutSeconds = 3) {
+            val fpsChanged = fps != targetFps
             outputWidth = width
             outputHeight = height
             targetFps = fps
             pipState = pip
             activeMode = resolvedMode
+            pipDirty = true
+            previewNeedsRedraw = true
 
-            flutterPreviewTexture.setDefaultBufferSize(width, height)
-            attachPreviewSurfaceOnGlThread(Surface(flutterPreviewTexture))
-
-            // Só reabre as câmeras se resolução base (720p <-> 1080p) ou FPS mudar;
-            // girar retrato <-> paisagem mantém o mesmo longSide/shortSide sem travar o preview.
-            if (captureFormatChanged && encoderEglSurface == EGL14.EGL_NO_SURFACE) {
-                closeBackCameraOnGlThread()
-                closeFrontCameraOnGlThread()
-            }
-            lastConfiguredLongSide = newLongSide
-            lastConfiguredShortSide = newShortSide
-            lastConfiguredFps = fps
-
+            attachPreviewSurfaceOnGlThread(flutterPreviewSurface)
             reconcileCamerasOnGlThread()
 
+            if (fpsChanged) {
+                nextFrameDeadlineNs = 0L
+            }
             if (!running) {
                 running = true
+                nextFrameDeadlineNs = 0L
                 glHandler?.post(renderTick)
             }
-            latch.countDown()
         }
-        latch.await(3, TimeUnit.SECONDS)
         return resolvedMode to captureNote
     }
 
-    fun attachEncoderSurface(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
-        val latch = CountDownLatch(1)
+    /**
+     * Reanexa superfície de preview recriada pelo `TextureRegistry.SurfaceProducer`
+     * (ex.: retorno do background com Impeller / Vulkan).
+     */
+    fun attachPreviewSurface(newSurface: Surface) {
         glHandler?.post {
+            attachPreviewSurfaceOnGlThread(newSurface)
+            if (!appInBackground && (disconnectedBySystem || hasMissingWantedCameraOnGlThread())) {
+                reconcileCamerasOnGlThread()
+            }
+        }
+    }
+
+    /**
+     * Libera a `EGLSurface` de preview sincronamente antes que o Flutter recicle o buffer
+     * subjacente em `SurfaceProducer.Callback.onSurfaceCleanup()`.
+     */
+    fun detachPreviewSurface() {
+        runOnGlThreadSync(timeoutSeconds = 2) {
+            detachPreviewSurfaceOnGlThread()
+        }
+    }
+
+    fun attachEncoderSurface(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        runOnGlThreadSync(timeoutSeconds = 2) {
             encoderWidth = width
             encoderHeight = height
             surfaceTexture.setDefaultBufferSize(width, height)
+            makeNothingCurrent()
             releaseEglSurface(encoderEglSurface)
             encoderSurface?.release()
             val s = Surface(surfaceTexture)
             encoderSurface = s
             encoderEglSurface = createWindowEglSurface(s)
-            latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
     }
 
     fun updateDisplayInfo(displayId: Int) {
-        activeDisplayId = displayId
+        if (activeDisplayId != displayId) {
+            activeDisplayId = displayId
+            previewNeedsRedraw = true
+        }
     }
 
     fun detachEncoderSurface() {
-        val latch = CountDownLatch(1)
-        glHandler?.post {
+        runOnGlThreadSync(timeoutSeconds = 2) {
             makeNothingCurrent()
             releaseEglSurface(encoderEglSurface)
             encoderEglSurface = EGL14.EGL_NO_SURFACE
             encoderSurface?.release()
             encoderSurface = null
-            latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
     }
 
     fun setCameraMode(requestedMode: String): String {
@@ -371,15 +410,12 @@ class DualCameraGlCompositor(
             else -> activeMode
         }
         glHandler?.post {
-            if (activeMode != resolved) {
-                val previousMode = activeMode
+            if (activeMode != resolved || hasMissingWantedCameraOnGlThread()) {
                 activeMode = resolved
-                // Se estava ou vai entrar em modo concorrente com IDs ou limites diferentes,
-                // reconcilia as sessões de forma limpa sem parar o renderTick do encoder.
-                if (previousMode == "dual" || resolved == "dual") {
-                    closeBackCameraOnGlThread()
-                    closeFrontCameraOnGlThread()
-                }
+                pipDirty = true
+                previewNeedsRedraw = true
+                // reconcileCamerasOnGlThread preserva automaticamente câmeras cuja
+                // especificação (cameraId, resolução, FPS) já coincide (ex.: dual <-> back em 720p@30).
                 reconcileCamerasOnGlThread()
             }
         }
@@ -387,126 +423,215 @@ class DualCameraGlCompositor(
     }
 
     fun updatePipState(newState: PipRenderState) {
-        pipState = newState
+        if (pipState != newState) {
+            pipState = newState
+            pipDirty = true
+        }
     }
 
     fun setAppInBackground(inBackground: Boolean) {
+        val wasInBackground = appInBackground
         appInBackground = inBackground
+        if (!inBackground) {
+            previewNeedsRedraw = true
+            if (wasInBackground || disconnectedBySystem) {
+                reconcileOnResume()
+            }
+        }
+    }
+
+    /**
+     * Reabre automaticamente qualquer câmera desconectada pelo sistema (ex.: chamada telefônica,
+     * assistente de voz ou política de privacidade em segundo plano) ao retomar o app.
+     */
+    fun reconcileOnResume() {
+        glHandler?.post {
+            previewNeedsRedraw = true
+            if (disconnectedBySystem || hasMissingWantedCameraOnGlThread()) {
+                reconcileCamerasOnGlThread()
+            }
+        }
     }
 
     fun releaseAll() {
         val thread = glThread ?: return
-        val latch = CountDownLatch(1)
-        glHandler?.post {
+        runOnGlThreadSync(timeoutSeconds = 2) {
             running = false
             glHandler?.removeCallbacksAndMessages(null)
             closeBackCameraOnGlThread()
             closeFrontCameraOnGlThread()
             releaseGlResourcesOnGlThread()
-            latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
         thread.quitSafely()
         glThread = null
         glHandler = null
         handlerExecutor = null
     }
 
+    private fun runOnGlThreadSync(timeoutSeconds: Long, block: () -> Unit) {
+        val handler = glHandler ?: return
+        if (Looper.myLooper() == handler.looper) {
+            block()
+            return
+        }
+        val latch = CountDownLatch(1)
+        if (handler.post {
+                try {
+                    block()
+                } finally {
+                    latch.countDown()
+                }
+            }
+        ) {
+            latch.await(timeoutSeconds, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun computeDualCaptureNote(
+        mode: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+    ): String? {
+        return if (mode == "dual" && (width > 1280 || height > 1280 || fps > profile.maxConcurrentFps)) {
+            "Modo Dual Camera ativo: sensores operando em ${profile.maxConcurrentWidth}x${profile.maxConcurrentHeight}@${profile.maxConcurrentFps}fps (limite térmico simultâneo Camera2) com upscale OpenGL."
+        } else {
+            null
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Gerenciamento Camera2 (Dual Concorrente + Single Hot-Swap)
+    // Gerenciamento Camera2 (Dual Concorrente + Single Hot-Swap sem reabertura inútil)
     // -------------------------------------------------------------------------
 
-    private fun reconcileCamerasOnGlThread() {
+    private fun desiredBackSpecOnGlThread(): CameraSessionSpec? {
         val wantBack = activeMode == "dual" || activeMode == "back"
-        val wantFront = activeMode == "dual" || activeMode == "front"
-
-        if (!wantBack) closeBackCameraOnGlThread()
-        if (!wantFront) closeFrontCameraOnGlThread()
+        if (!wantBack) return null
+        val camId = if (activeMode == "dual") {
+            profile.concurrentBackId ?: profile.primaryBackId
+        } else {
+            profile.primaryBackId
+        } ?: return null
 
         val longSide = maxOf(outputWidth, outputHeight)
         val shortSide = minOf(outputWidth, outputHeight)
+        return CameraSessionSpec(
+            cameraId = camId,
+            targetLong = if (activeMode == "dual") profile.maxConcurrentWidth else longSide,
+            targetShort = if (activeMode == "dual") profile.maxConcurrentHeight else shortSide,
+            targetFps = if (activeMode == "dual") profile.maxConcurrentFps else targetFps,
+        )
+    }
 
-        if (wantBack && backDevice == null && !backOpening) {
-            val camId = if (activeMode == "dual") {
-                profile.concurrentBackId ?: profile.primaryBackId
-            } else {
-                profile.primaryBackId
-            }
-            if (camId != null) {
-                val targetL = if (activeMode == "dual") profile.maxConcurrentWidth else longSide
-                val targetS = if (activeMode == "dual") profile.maxConcurrentHeight else shortSide
-                val targetFpsCap = if (activeMode == "dual") profile.maxConcurrentFps else targetFps
-                openSingleCameraOnGlThread(
-                    cameraId = camId,
-                    isFront = false,
-                    desiredLong = targetL,
-                    desiredShort = targetS,
-                    desiredFps = targetFpsCap,
-                )
+    private fun desiredFrontSpecOnGlThread(): CameraSessionSpec? {
+        val wantFront = activeMode == "dual" || activeMode == "front"
+        if (!wantFront) return null
+        val camId = if (activeMode == "dual") {
+            profile.concurrentFrontId ?: profile.primaryFrontId
+        } else {
+            profile.primaryFrontId
+        } ?: return null
+
+        val longSide = maxOf(outputWidth, outputHeight)
+        val shortSide = minOf(outputWidth, outputHeight)
+        return CameraSessionSpec(
+            cameraId = camId,
+            targetLong = if (activeMode == "dual") profile.maxConcurrentWidth else longSide,
+            targetShort = if (activeMode == "dual") profile.maxConcurrentHeight else shortSide,
+            targetFps = if (activeMode == "dual") profile.maxConcurrentFps else targetFps,
+        )
+    }
+
+    private fun hasMissingWantedCameraOnGlThread(): Boolean {
+        val backSpec = desiredBackSpecOnGlThread()
+        val frontSpec = desiredFrontSpecOnGlThread()
+        val backMissing = backSpec != null && backDevice == null && !backOpening
+        val frontMissing = frontSpec != null && frontDevice == null && !frontOpening
+        return backMissing || frontMissing
+    }
+
+    private fun reconcileCamerasOnGlThread() {
+        val desiredBack = desiredBackSpecOnGlThread()
+        val desiredFront = desiredFrontSpecOnGlThread()
+        val isEncodingLive = encoderEglSurface != EGL14.EGL_NO_SURFACE
+
+        // 1. Fecha câmeras não desejadas ou cuja especificação mudou
+        if (desiredBack == null) {
+            closeBackCameraOnGlThread()
+        } else if ((backDevice != null || backOpening) &&
+            !StreamingPureMath.shouldKeepCameraOpen(backOpenedSpec, desiredBack)
+        ) {
+            // Durante a live, resolução/FPS base são fixos, mas hot-swap 1080p60 back -> dual 720p30
+            // precisa ajustar o stream da câmera traseira ao limite concorrente do ISP.
+            if (!isEncodingLive || activeMode == "dual" || backOpenedSpec?.cameraId != desiredBack.cameraId) {
+                closeBackCameraOnGlThread()
             }
         }
 
-        if (wantFront && frontDevice == null && !frontOpening) {
-            val camId = if (activeMode == "dual") {
-                profile.concurrentFrontId ?: profile.primaryFrontId
-            } else {
-                profile.primaryFrontId
+        if (desiredFront == null) {
+            closeFrontCameraOnGlThread()
+        } else if ((frontDevice != null || frontOpening) &&
+            !StreamingPureMath.shouldKeepCameraOpen(frontOpenedSpec, desiredFront)
+        ) {
+            if (!isEncodingLive || activeMode == "dual" || frontOpenedSpec?.cameraId != desiredFront.cameraId) {
+                closeFrontCameraOnGlThread()
             }
-            if (camId != null) {
-                val targetL = if (activeMode == "dual") profile.maxConcurrentWidth else longSide
-                val targetS = if (activeMode == "dual") profile.maxConcurrentHeight else shortSide
-                val targetFpsCap = if (activeMode == "dual") profile.maxConcurrentFps else targetFps
-                openSingleCameraOnGlThread(
-                    cameraId = camId,
-                    isFront = true,
-                    desiredLong = targetL,
-                    desiredShort = targetS,
-                    desiredFps = targetFpsCap,
-                )
-            }
+        }
+
+        // 2. Abre câmeras faltantes
+        if (desiredBack != null && backDevice == null && !backOpening) {
+            openSingleCameraOnGlThread(spec = desiredBack, isFront = false)
+        }
+
+        if (desiredFront != null && frontDevice == null && !frontOpening) {
+            openSingleCameraOnGlThread(spec = desiredFront, isFront = true)
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun openSingleCameraOnGlThread(
-        cameraId: String,
+        spec: CameraSessionSpec,
         isFront: Boolean,
-        desiredLong: Int,
-        desiredShort: Int,
-        desiredFps: Int,
     ) {
+        // Valida targetSurface ANTES de marcar frontOpening/backOpening = true
+        // para jamais travar a flag em true caso a superfície seja nula ou inválida.
+        val targetSurface = (if (isFront) frontCameraSurface else backCameraSurface)
+            ?.takeIf { it.isValid }
+            ?: return
+
         val chosenSize = CameraConcurrencyInspector.pickBestSurfaceSize(
             cameraManager,
-            cameraId,
-            desiredLong,
-            desiredShort,
+            spec.cameraId,
+            spec.targetLong,
+            spec.targetShort,
         )
         val fpsRange = CameraConcurrencyInspector.pickBestFpsRange(
             cameraManager,
-            cameraId,
-            desiredFps,
+            spec.cameraId,
+            spec.targetFps,
         )
-        val sensorOrientation = CameraConcurrencyInspector.getSensorOrientation(cameraManager, cameraId)
+        val sensorOrientation =
+            CameraConcurrencyInspector.getSensorOrientation(cameraManager, spec.cameraId)
 
         if (isFront) {
             frontOpening = true
+            frontOpenedSpec = spec
             frontBufferSize = chosenSize
             frontSensorOrientation = sensorOrientation
             frontHasFirstFrame = false
             frontSurfaceTexture?.setDefaultBufferSize(chosenSize.width, chosenSize.height)
         } else {
             backOpening = true
+            backOpenedSpec = spec
             backBufferSize = chosenSize
             backSensorOrientation = sensorOrientation
             backHasFirstFrame = false
             backSurfaceTexture?.setDefaultBufferSize(chosenSize.width, chosenSize.height)
         }
 
-        val targetSurface = (if (isFront) frontCameraSurface else backCameraSurface) ?: return
-
         try {
             cameraManager.openCamera(
-                cameraId,
+                spec.cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
                         if (isFront) {
@@ -516,10 +641,18 @@ class DualCameraGlCompositor(
                             backOpening = false
                             backDevice = camera
                         }
+                        if (disconnectedBySystem && !hasMissingWantedCameraOnGlThread()) {
+                            disconnectedBySystem = false
+                            onCameraWarning(
+                                activeMode,
+                                computeDualCaptureNote(activeMode, outputWidth, outputHeight, targetFps),
+                            )
+                        }
                         createRepeatingSession(camera, targetSurface, fpsRange, isFront)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
+                        Log.w(TAG, "CameraDevice disconnected on cameraId=${spec.cameraId} (front=$isFront)")
                         if (isFront) {
                             frontOpening = false
                             closeFrontCameraOnGlThread()
@@ -527,10 +660,16 @@ class DualCameraGlCompositor(
                             backOpening = false
                             closeBackCameraOnGlThread()
                         }
+                        disconnectedBySystem = true
+                        val lensLabel = if (isFront) "frontal" else "traseira"
+                        onCameraWarning(
+                            activeMode,
+                            "Câmera $lensLabel desconectada temporariamente pelo sistema. Será reaberta automaticamente ao retomar o estúdio.",
+                        )
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        Log.w(TAG, "CameraDevice error ($error) on cameraId=$cameraId (front=$isFront)")
+                        Log.w(TAG, "CameraDevice error ($error) on cameraId=${spec.cameraId} (front=$isFront)")
                         if (isFront) {
                             frontOpening = false
                             closeFrontCameraOnGlThread()
@@ -540,8 +679,19 @@ class DualCameraGlCompositor(
                         }
                         // Fallback automático gracioso se o hardware recusar a 2ª câmera em modo Dual
                         if (activeMode == "dual") {
-                            activeMode = if (isFront) "back" else "front"
+                            val fallbackMode = if (isFront && profile.hasBackCamera) {
+                                "back"
+                            } else if (!isFront && profile.hasFrontCamera) {
+                                "front"
+                            } else {
+                                "back"
+                            }
+                            activeMode = fallbackMode
+                            pipDirty = true
+                            previewNeedsRedraw = true
+                            reconcileCamerasOnGlThread()
                             onCameraWarning(
+                                fallbackMode,
                                 "O hardware limitou a abertura simultânea das câmeras neste momento. Alternado automaticamente para câmera única.",
                             )
                         }
@@ -550,11 +700,30 @@ class DualCameraGlCompositor(
                 glHandler,
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to open camera $cameraId", e)
-            if (isFront) frontOpening = false else backOpening = false
+            Log.e(TAG, "Failed to open camera ${spec.cameraId}", e)
+            if (isFront) {
+                frontOpening = false
+                frontOpenedSpec = null
+            } else {
+                backOpening = false
+                backOpenedSpec = null
+            }
             if (activeMode == "dual") {
-                activeMode = "back"
-                onCameraWarning("Não foi possível abrir Dual Camera simultânea: ${e.message}")
+                val fallbackMode = if (isFront && profile.hasBackCamera) {
+                    "back"
+                } else if (!isFront && profile.hasFrontCamera) {
+                    "front"
+                } else {
+                    "back"
+                }
+                activeMode = fallbackMode
+                pipDirty = true
+                previewNeedsRedraw = true
+                reconcileCamerasOnGlThread()
+                onCameraWarning(
+                    fallbackMode,
+                    "Não foi possível abrir Dual Camera simultânea: ${e.message}",
+                )
             }
         }
     }
@@ -587,10 +756,20 @@ class DualCameraGlCompositor(
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     Log.w(TAG, "CameraCaptureSession configureFailed (front=$isFront)")
-                    if (activeMode == "dual" && isFront) {
-                        closeFrontCameraOnGlThread()
-                        activeMode = "back"
+                    if (activeMode == "dual") {
+                        val fallbackMode = if (isFront) {
+                            closeFrontCameraOnGlThread()
+                            "back"
+                        } else {
+                            closeBackCameraOnGlThread()
+                            "front"
+                        }
+                        activeMode = fallbackMode
+                        pipDirty = true
+                        previewNeedsRedraw = true
+                        reconcileCamerasOnGlThread()
                         onCameraWarning(
+                            fallbackMode,
                             "Combinação de stream concorrente não aceita pelo ISP deste aparelho. Modo câmera única ativado.",
                         )
                     }
@@ -621,6 +800,7 @@ class DualCameraGlCompositor(
         runCatching { backDevice?.close() }
         backDevice = null
         backOpening = false
+        backOpenedSpec = null
         backHasFirstFrame = false
     }
 
@@ -630,26 +810,59 @@ class DualCameraGlCompositor(
         runCatching { frontDevice?.close() }
         frontDevice = null
         frontOpening = false
+        frontOpenedSpec = null
         frontHasFirstFrame = false
     }
 
     // -------------------------------------------------------------------------
-    // Renderização OpenGL ES 2.0 + Composição Picture-in-Picture
+    // Renderização OpenGL ES 2.0 + Composição Picture-in-Picture (Máx. 2 eglMakeCurrent)
     // -------------------------------------------------------------------------
 
-    private fun renderFrameOnGlThread() {
+    private fun renderFrameOnGlThread(
+        renderPreview: Boolean,
+        renderEncoder: Boolean,
+        displayRotDeg: Int,
+    ) {
         if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
 
-        // Precisa de um contexto ativo para atualizar texturas OES
-        val activeReadDraw = when {
-            encoderEglSurface != EGL14.EGL_NO_SURFACE -> encoderEglSurface
-            previewEglSurface != EGL14.EGL_NO_SURFACE -> previewEglSurface
-            else -> return
-        }
-        if (!EGL14.eglMakeCurrent(eglDisplay, activeReadDraw, activeReadDraw, eglContext)) {
-            return
+        var texturesUpdated = false
+
+        // 1. Torna previewEglSurface atual primeiro quando visível -> atualiza OES -> desenha e faz swap
+        if (renderPreview && !appInBackground && previewEglSurface != EGL14.EGL_NO_SURFACE) {
+            if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
+                updatePendingOesTexturesOnCurrentContext()
+                texturesUpdated = true
+                pipDirty = false
+                previewNeedsRedraw = false
+                lastRenderedDisplayRotDeg = displayRotDeg
+
+                drawScene(outputWidth, outputHeight, displayRotDeg)
+                if (!EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)) {
+                    val err = EGL14.eglGetError()
+                    if (err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_BAD_NATIVE_WINDOW) {
+                        Log.w(TAG, "Preview EGLSurface invalidada (0x${Integer.toHexString(err)}); desanexando até nova superfície.")
+                        detachPreviewSurfaceOnGlThread()
+                    }
+                }
+            }
         }
 
+        // 2. Alterna uma única vez para encoderEglSurface -> desenha, carimba timestamp e faz swap
+        if (renderEncoder && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
+                if (!texturesUpdated) {
+                    updatePendingOesTexturesOnCurrentContext()
+                    pipDirty = false
+                    lastRenderedDisplayRotDeg = displayRotDeg
+                }
+                drawScene(encoderWidth, encoderHeight, displayRotDeg)
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, System.nanoTime())
+                EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+            }
+        }
+    }
+
+    private fun updatePendingOesTexturesOnCurrentContext() {
         if (backFramePending) {
             backFramePending = false
             runCatching {
@@ -664,25 +877,6 @@ class DualCameraGlCompositor(
                 frontSurfaceTexture?.updateTexImage()
                 frontSurfaceTexture?.getTransformMatrix(frontStMatrix)
                 frontHasFirstFrame = true
-            }
-        }
-
-        val displayRotDeg = currentDisplayRotationDegrees()
-
-        // 1. Desenha no Preview do Flutter (quando visível em primeiro plano)
-        if (!appInBackground && previewEglSurface != EGL14.EGL_NO_SURFACE) {
-            if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
-                drawScene(outputWidth, outputHeight, displayRotDeg)
-                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-            }
-        }
-
-        // 2. Desenha na Surface do Encoder H.264 do RootEncoder (sempre ativo durante a live, inclusive tela bloqueada)
-        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-            if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
-                drawScene(encoderWidth, encoderHeight, displayRotDeg)
-                EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, System.nanoTime())
-                EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
             }
         }
     }
@@ -798,26 +992,18 @@ class DualCameraGlCompositor(
         vpH: Int,
         isPip: Boolean,
     ) {
-        if (vpW <= 0 || vpH <= 0) return
+        if (vpW <= 0 || vpH <= 0 || shaderProgram == 0) return
         GLES20.glViewport(vpX, vpY, vpW, vpH)
         GLES20.glUseProgram(shaderProgram)
 
-        val swapped = ((sensorOrientation + displayRotDeg) % 180) != 0
-        val uprightCamW = if (swapped) bufferSize.height.toFloat() else bufferSize.width.toFloat()
-        val uprightCamH = if (swapped) bufferSize.width.toFloat() else bufferSize.height.toFloat()
-
-        val sourceAspect = if (uprightCamH > 0f) uprightCamW / uprightCamH else 1f
-        val targetAspect = vpW.toFloat() / vpH.toFloat()
-
-        val cropX: Float
-        val cropY: Float
-        if (sourceAspect > targetAspect) {
-            cropX = targetAspect / sourceAspect
-            cropY = 1.0f
-        } else {
-            cropX = 1.0f
-            cropY = sourceAspect / targetAspect
-        }
+        val crop = StreamingPureMath.computeCenterCropScale(
+            bufferWidth = bufferSize.width,
+            bufferHeight = bufferSize.height,
+            sensorOrientation = sensorOrientation,
+            displayRotDeg = displayRotDeg,
+            viewportWidth = vpW,
+            viewportHeight = vpH,
+        )
 
         quadBuffer.position(0)
         GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
@@ -828,7 +1014,7 @@ class DualCameraGlCompositor(
         GLES20.glEnableVertexAttribArray(aTexCoordLoc)
 
         GLES20.glUniformMatrix4fv(uSTMatrixLoc, 1, false, stMatrix, 0)
-        GLES20.glUniform2f(uCropScaleLoc, cropX, cropY)
+        GLES20.glUniform2f(uCropScaleLoc, crop.cropX, crop.cropY)
         GLES20.glUniform1i(uDisplayRotationLoc, displayRotDeg)
         GLES20.glUniform1i(uExtraMirrorXLoc, if (extraMirrorX) 1 else 0)
         GLES20.glUniform1i(uIsPipLoc, if (isPip) 1 else 0)
@@ -857,31 +1043,53 @@ class DualCameraGlCompositor(
     }
 
     // -------------------------------------------------------------------------
-    // Setup & Teardown EGL14 / Shaders / OES Textures
+    // Setup & Teardown EGL14 / Shaders / OES Textures com verificação estrita
     // -------------------------------------------------------------------------
 
     private fun ensureThreadAndEgl() {
-        if (glThread != null) return
+        if (glThread != null && eglDisplay != EGL14.EGL_NO_DISPLAY) return
         val thread = HandlerThread("DualCamGlThread").apply { start() }
         val handler = Handler(thread.looper)
         glThread = thread
         glHandler = handler
         handlerExecutor = Executor { cmd -> handler.post(cmd) }
 
+        var initFailure: Throwable? = null
         val latch = CountDownLatch(1)
         handler.post {
-            initEglAndShadersOnGlThread()
-            latch.countDown()
+            try {
+                initEglAndShadersOnGlThread()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Falha crítica ao inicializar contexto EGL/GLSL", t)
+                initFailure = t
+                runCatching { releaseGlResourcesOnGlThread() }
+            } finally {
+                latch.countDown()
+            }
         }
         latch.await(3, TimeUnit.SECONDS)
+
+        initFailure?.let { err ->
+            thread.quitSafely()
+            glThread = null
+            glHandler = null
+            handlerExecutor = null
+            throw IllegalStateException("Falha ao inicializar pipeline OpenGL ES 2.0: ${err.message}", err)
+        }
     }
 
     private fun initEglAndShadersOnGlThread() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        val version = IntArray(2)
-        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+            throw IllegalStateException("eglGetDisplay falhou (0x${Integer.toHexString(EGL14.eglGetError())})")
+        }
 
-        val attribList = intArrayOf(
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+            throw IllegalStateException("eglInitialize falhou (0x${Integer.toHexString(EGL14.eglGetError())})")
+        }
+
+        val recordableAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
@@ -892,7 +1100,42 @@ class DualCameraGlCompositor(
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+        val choseRecordable = EGL14.eglChooseConfig(
+            eglDisplay,
+            recordableAttribs,
+            0,
+            configs,
+            0,
+            1,
+            numConfigs,
+            0,
+        ) && numConfigs[0] > 0 && configs[0] != null
+
+        if (!choseRecordable) {
+            Log.w(TAG, "EGL_RECORDABLE_ANDROID não suportado diretamente; aplicando fallback eglChooseConfig padrão.")
+            val fallbackAttribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_NONE,
+            )
+            val choseFallback = EGL14.eglChooseConfig(
+                eglDisplay,
+                fallbackAttribs,
+                0,
+                configs,
+                0,
+                1,
+                numConfigs,
+                0,
+            ) && numConfigs[0] > 0 && configs[0] != null
+
+            if (!choseFallback) {
+                throw IllegalStateException("eglChooseConfig falhou (0x${Integer.toHexString(EGL14.eglGetError())})")
+            }
+        }
         eglConfig = configs[0]
 
         val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
@@ -902,56 +1145,90 @@ class DualCameraGlCompositor(
             EGL14.EGL_NO_CONTEXT,
             ctxAttribs,
             0,
-        )
+        ) ?: EGL14.EGL_NO_CONTEXT
+        if (eglContext == EGL14.EGL_NO_CONTEXT) {
+            throw IllegalStateException("eglCreateContext falhou (0x${Integer.toHexString(EGL14.eglGetError())})")
+        }
 
         // Pbuffer temporário 1x1 para compilar shaders e criar texturas OES antes de anexar Surfaces
         val pbufAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
         val tempPbuffer = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufAttribs, 0)
-        EGL14.eglMakeCurrent(eglDisplay, tempPbuffer, tempPbuffer, eglContext)
-
-        shaderProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-        aPositionLoc = GLES20.glGetAttribLocation(shaderProgram, "aPosition")
-        aTexCoordLoc = GLES20.glGetAttribLocation(shaderProgram, "aTexCoord")
-        uSTMatrixLoc = GLES20.glGetUniformLocation(shaderProgram, "uSTMatrix")
-        uCropScaleLoc = GLES20.glGetUniformLocation(shaderProgram, "uCropScale")
-        uDisplayRotationLoc = GLES20.glGetUniformLocation(shaderProgram, "uDisplayRotation")
-        uExtraMirrorXLoc = GLES20.glGetUniformLocation(shaderProgram, "uExtraMirrorX")
-        uIsPipLoc = GLES20.glGetUniformLocation(shaderProgram, "uIsPip")
-        uQuadSizePxLoc = GLES20.glGetUniformLocation(shaderProgram, "uQuadSizePx")
-        sTextureLoc = GLES20.glGetUniformLocation(shaderProgram, "sTexture")
-
-        val texIds = IntArray(2)
-        GLES20.glGenTextures(2, texIds, 0)
-        backTexId = texIds[0]
-        frontTexId = texIds[1]
-        configureOesTexture(backTexId)
-        configureOesTexture(frontTexId)
-
-        backSurfaceTexture = SurfaceTexture(backTexId).apply {
-            setOnFrameAvailableListener({ backFramePending = true }, glHandler)
+        if (tempPbuffer == null || tempPbuffer == EGL14.EGL_NO_SURFACE) {
+            throw IllegalStateException("eglCreatePbufferSurface falhou (0x${Integer.toHexString(EGL14.eglGetError())})")
         }
-        frontSurfaceTexture = SurfaceTexture(frontTexId).apply {
-            setOnFrameAvailableListener({ frontFramePending = true }, glHandler)
+        if (!EGL14.eglMakeCurrent(eglDisplay, tempPbuffer, tempPbuffer, eglContext)) {
+            EGL14.eglDestroySurface(eglDisplay, tempPbuffer)
+            throw IllegalStateException("eglMakeCurrent em pbuffer falhou (0x${Integer.toHexString(EGL14.eglGetError())})")
         }
-        backCameraSurface = Surface(backSurfaceTexture)
-        frontCameraSurface = Surface(frontSurfaceTexture)
 
-        makeNothingCurrent()
-        EGL14.eglDestroySurface(eglDisplay, tempPbuffer)
+        try {
+            shaderProgram = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+            aPositionLoc = GLES20.glGetAttribLocation(shaderProgram, "aPosition")
+            aTexCoordLoc = GLES20.glGetAttribLocation(shaderProgram, "aTexCoord")
+            uSTMatrixLoc = GLES20.glGetUniformLocation(shaderProgram, "uSTMatrix")
+            uCropScaleLoc = GLES20.glGetUniformLocation(shaderProgram, "uCropScale")
+            uDisplayRotationLoc = GLES20.glGetUniformLocation(shaderProgram, "uDisplayRotation")
+            uExtraMirrorXLoc = GLES20.glGetUniformLocation(shaderProgram, "uExtraMirrorX")
+            uIsPipLoc = GLES20.glGetUniformLocation(shaderProgram, "uIsPip")
+            uQuadSizePxLoc = GLES20.glGetUniformLocation(shaderProgram, "uQuadSizePx")
+            sTextureLoc = GLES20.glGetUniformLocation(shaderProgram, "sTexture")
+
+            val texIds = IntArray(2)
+            GLES20.glGenTextures(2, texIds, 0)
+            backTexId = texIds[0]
+            frontTexId = texIds[1]
+            configureOesTexture(backTexId)
+            configureOesTexture(frontTexId)
+
+            backSurfaceTexture = SurfaceTexture(backTexId).apply {
+                setOnFrameAvailableListener({ backFramePending = true }, glHandler)
+            }
+            frontSurfaceTexture = SurfaceTexture(frontTexId).apply {
+                setOnFrameAvailableListener({ frontFramePending = true }, glHandler)
+            }
+            backCameraSurface = Surface(backSurfaceTexture)
+            frontCameraSurface = Surface(frontSurfaceTexture)
+        } finally {
+            makeNothingCurrent()
+            EGL14.eglDestroySurface(eglDisplay, tempPbuffer)
+        }
     }
 
     private fun attachPreviewSurfaceOnGlThread(newSurface: Surface) {
-        makeNothingCurrent()
-        releaseEglSurface(previewEglSurface)
-        previewSurface?.release()
-        previewSurface = newSurface
-        previewEglSurface = createWindowEglSurface(newSurface)
+        if (!newSurface.isValid) return
+        if (previewSurface === newSurface && previewEglSurface != EGL14.EGL_NO_SURFACE) {
+            previewNeedsRedraw = true
+            return
+        }
+        detachPreviewSurfaceOnGlThread()
+        val createdEgl = createWindowEglSurface(newSurface)
+        if (createdEgl != EGL14.EGL_NO_SURFACE) {
+            previewSurface = newSurface
+            previewEglSurface = createdEgl
+            previewNeedsRedraw = true
+        }
+    }
+
+    private fun detachPreviewSurfaceOnGlThread() {
+        if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+            makeNothingCurrent()
+            releaseEglSurface(previewEglSurface)
+            previewEglSurface = EGL14.EGL_NO_SURFACE
+        }
+        // Não chama previewSurface?.release() pois a Surface pertence ao SurfaceProducer do Flutter.
+        previewSurface = null
     }
 
     private fun createWindowEglSurface(surface: Surface): EGLSurface {
         val cfg = eglConfig ?: return EGL14.EGL_NO_SURFACE
+        if (!surface.isValid) return EGL14.EGL_NO_SURFACE
         val attribs = intArrayOf(EGL14.EGL_NONE)
-        return EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attribs, 0)
+        val eglSurf = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attribs, 0)
+        if (eglSurf == null || eglSurf == EGL14.EGL_NO_SURFACE) {
+            Log.e(TAG, "eglCreateWindowSurface falhou (0x${Integer.toHexString(EGL14.eglGetError())})")
+            return EGL14.EGL_NO_SURFACE
+        }
+        return eglSurf
     }
 
     private fun releaseEglSurface(eglSurf: EGLSurface) {
@@ -997,26 +1274,101 @@ class DualCameraGlCompositor(
 
     private fun buildProgram(vertexSrc: String, fragmentSrc: String): Int {
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexSrc)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSrc)
+        val fs = try {
+            compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSrc)
+        } catch (t: Throwable) {
+            GLES20.glDeleteShader(vs)
+            throw t
+        }
+
         val prog = GLES20.glCreateProgram()
+        if (prog == 0) {
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            throw IllegalStateException("glCreateProgram retornou 0")
+        }
+
         GLES20.glAttachShader(prog, vs)
         GLES20.glAttachShader(prog, fs)
         GLES20.glLinkProgram(prog)
+
+        // Libera objetos de shader individuais imediatamente após o link
+        GLES20.glDetachShader(prog, vs)
+        GLES20.glDetachShader(prog, fs)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            val infoLog = GLES20.glGetProgramInfoLog(prog)
+            Log.e(TAG, "Erro ao linkar programa GLSL: $infoLog")
+            GLES20.glDeleteProgram(prog)
+            throw IllegalStateException("GLSL link falhou: $infoLog")
+        }
         return prog
     }
 
     private fun compileShader(type: Int, src: String): Int {
         val shader = GLES20.glCreateShader(type)
+        if (shader == 0) {
+            throw IllegalStateException("glCreateShader($type) retornou 0")
+        }
         GLES20.glShaderSource(shader, src)
         GLES20.glCompileShader(shader)
+
+        val compileStatus = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compileStatus, 0)
+        if (compileStatus[0] == 0) {
+            val infoLog = GLES20.glGetShaderInfoLog(shader)
+            Log.e(TAG, "Erro ao compilar shader (type=$type): $infoLog")
+            GLES20.glDeleteShader(shader)
+            throw IllegalStateException("GLSL compile falhou: $infoLog")
+        }
         return shader
     }
 
     private fun releaseGlResourcesOnGlThread() {
+        // Garante contexto EGL ativo antes de liberar shaderProgram e texturas OES na GPU
+        var tempCleanupPbuffer: EGLSurface = EGL14.EGL_NO_SURFACE
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglContext != EGL14.EGL_NO_CONTEXT) {
+            val activeSurface = when {
+                previewEglSurface != EGL14.EGL_NO_SURFACE -> previewEglSurface
+                encoderEglSurface != EGL14.EGL_NO_SURFACE -> encoderEglSurface
+                eglConfig != null -> {
+                    val pbufAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
+                    EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufAttribs, 0).also {
+                        tempCleanupPbuffer = it
+                    }
+                }
+                else -> EGL14.EGL_NO_SURFACE
+            }
+
+            if (activeSurface != EGL14.EGL_NO_SURFACE &&
+                EGL14.eglMakeCurrent(eglDisplay, activeSurface, activeSurface, eglContext)
+            ) {
+                if (shaderProgram != 0) {
+                    GLES20.glDeleteProgram(shaderProgram)
+                    shaderProgram = 0
+                }
+                val texturesToDelete = intArrayOf(backTexId, frontTexId)
+                    .filter { it != 0 }
+                    .toIntArray()
+                if (texturesToDelete.isNotEmpty()) {
+                    GLES20.glDeleteTextures(texturesToDelete.size, texturesToDelete, 0)
+                }
+                backTexId = 0
+                frontTexId = 0
+            }
+        }
+
         makeNothingCurrent()
+        if (tempCleanupPbuffer != EGL14.EGL_NO_SURFACE) {
+            releaseEglSurface(tempCleanupPbuffer)
+        }
+
         releaseEglSurface(previewEglSurface)
         previewEglSurface = EGL14.EGL_NO_SURFACE
-        previewSurface?.release()
         previewSurface = null
 
         releaseEglSurface(encoderEglSurface)
@@ -1029,8 +1381,10 @@ class DualCameraGlCompositor(
         frontCameraSurface?.release()
         frontCameraSurface = null
 
+        backSurfaceTexture?.setOnFrameAvailableListener(null)
         backSurfaceTexture?.release()
         backSurfaceTexture = null
+        frontSurfaceTexture?.setOnFrameAvailableListener(null)
         frontSurfaceTexture?.release()
         frontSurfaceTexture = null
 
@@ -1042,5 +1396,6 @@ class DualCameraGlCompositor(
             EGL14.eglTerminate(eglDisplay)
             eglDisplay = EGL14.EGL_NO_DISPLAY
         }
+        eglConfig = null
     }
 }

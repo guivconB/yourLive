@@ -32,30 +32,41 @@ class StreamingForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopAndCleanupSelf()
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_STOP_FROM_NOTIFICATION -> {
                 StreamSessionCoordinator.stopBroadcastFromNotification()
-                releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopAndCleanupSelf()
                 return START_NOT_STICKY
             }
 
             ACTION_STOP_SERVICE -> {
-                releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopAndCleanupSelf()
                 return START_NOT_STICKY
             }
 
             else -> {
-                val platform = intent?.getStringExtra(EXTRA_PLATFORM) ?: "RTMP"
-                val statusText = intent?.getStringExtra(EXTRA_STATUS) ?: "Transmitindo ao vivo"
+                if (!StreamSessionCoordinator.isBroadcastSessionActive()) {
+                    stopAndCleanupSelf()
+                    return START_NOT_STICKY
+                }
+                val platform = intent.getStringExtra(EXTRA_PLATFORM) ?: "RTMP"
+                val statusText = intent.getStringExtra(EXTRA_STATUS) ?: "Transmitindo ao vivo"
                 promoteToForeground(platform, statusText)
                 acquireWakeLock()
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
+    }
+
+    private fun stopAndCleanupSelf() {
+        releaseWakeLock()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     private fun promoteToForeground(platform: String, statusText: String) {
@@ -147,6 +158,7 @@ class StreamingForegroundService : Service() {
 
     override fun onDestroy() {
         releaseWakeLock()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
 
@@ -174,10 +186,9 @@ class StreamingForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, StreamingForegroundService::class.java).apply {
-                action = ACTION_STOP_SERVICE
+            runCatching {
+                context.stopService(Intent(context, StreamingForegroundService::class.java))
             }
-            runCatching { context.startService(intent) }
         }
     }
 }

@@ -24,6 +24,8 @@ class MainActivity : FlutterActivity() {
         private const val METHOD_CHANNEL = "com.yourlive.app/stream_methods"
         private const val EVENT_CHANNEL = "com.yourlive.app/stream_events"
         private const val PERMISSION_REQUEST_CODE = 9401
+        private const val PERMISSION_PREFS = "yourlive_permission_prefs"
+        private const val KEY_NOTIF_PERMISSION_PROMPTED = "notif_permission_prompted"
     }
 
     private var pendingPermissionResult: MethodChannel.Result? = null
@@ -247,36 +249,56 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun ensureRuntimePermissions(result: MethodChannel.Result) {
-        val required = mutableListOf(
+        val required = listOf(
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO,
         )
-        // Notificações são solicitadas para exibir o status do ForegroundService na One UI 9,
-        // mas apenas CAMERA + RECORD_AUDIO bloqueiam o uso do estúdio se negadas.
-        val requestList = mutableListOf<String>().apply {
-            addAll(required)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-
-        val missing = requestList.filter {
+        val missingCore = required.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
 
-        val coreGranted = required.all {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-        }
+        val prefs = getSharedPreferences(PERMISSION_PREFS, MODE_PRIVATE)
+        val notifAlreadyPrompted = prefs.getBoolean(KEY_NOTIF_PERMISSION_PROMPTED, false)
+        val shouldRequestNotifications =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !notifAlreadyPrompted &&
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) != PackageManager.PERMISSION_GRANTED
 
-        if (missing.isEmpty() || (coreGranted && pendingPermissionResult != null)) {
+        // Se CAMERA + RECORD_AUDIO já estão concedidas e POST_NOTIFICATIONS já foi concedida
+        // ou já foi perguntada anteriormente (e recusada), retorna imediatamente sem loop infinito.
+        if (missingCore.isEmpty() && !shouldRequestNotifications) {
             result.success(true)
             return
+        }
+
+        if (pendingPermissionResult != null) {
+            if (missingCore.isEmpty()) {
+                result.success(true)
+            } else {
+                result.error(
+                    "PERMISSION_IN_PROGRESS",
+                    "Solicitação de permissões já em andamento.",
+                    null,
+                )
+            }
+            return
+        }
+
+        val toRequest = buildList {
+            addAll(missingCore)
+            if (shouldRequestNotifications) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                prefs.edit().putBoolean(KEY_NOTIF_PERMISSION_PROMPTED, true).apply()
+            }
         }
 
         pendingPermissionResult = result
         ActivityCompat.requestPermissions(
             this,
-            missing.toTypedArray(),
+            toRequest.toTypedArray(),
             PERMISSION_REQUEST_CODE,
         )
     }
