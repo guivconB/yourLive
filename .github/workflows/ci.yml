@@ -63,4 +63,4 @@ jobs:
           fi
           chmod +x android/gradlew
           cd android
-          ./gradlew testDebugUnitTest --stacktrace
+          ./gradlew :app:testDebugUnitTest --stacktrace
