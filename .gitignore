@@ -32,6 +32,7 @@ migrate_working_dir/
 *.pfx
 *.key
 key.properties
+android/key.properties
 local.properties
 
 # Flutter/Dart/Pub generated files & caches
