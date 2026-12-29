@@ -11,6 +11,7 @@ import 'package:your_live/domain/models/stream_config.dart';
 import 'package:your_live/domain/models/stream_destination.dart';
 import 'package:your_live/domain/models/stream_platform.dart';
 import 'package:your_live/domain/models/stream_telemetry.dart';
+import 'package:your_live/presentation/widgets/settings_sheet.dart';
 
 final class FakeStreamEngine implements StreamOutputEngine {
   FakeStreamEngine({this.supportsDual = true});
@@ -43,7 +44,6 @@ final class FakeStreamEngine implements StreamOutputEngine {
     required CameraMode preferredMode,
     required PipLayoutConfig pipLayout,
     required bool isLandscape,
-    required int displayRotationDegrees,
   }) async {
     previewInitCalls += 1;
     currentMode = (!supportsDual && preferredMode == CameraMode.dualPip)
@@ -71,7 +71,6 @@ final class FakeStreamEngine implements StreamOutputEngine {
     required List<StreamDestination> destinations,
     required StreamConfig config,
     required bool isLandscape,
-    required int displayRotationDegrees,
   }) async {
     lastBroadcastLandscape = isLandscape;
     lastBroadcastWidth = config.resolution.widthFor(isLandscape: isLandscape);
@@ -131,6 +130,8 @@ final class InMemoryDestinationStorage implements DestinationStorage {
   StreamConfig config = const StreamConfig();
   CameraMode preferredMode = CameraMode.dualPip;
   PipLayoutConfig pip = const PipLayoutConfig();
+  int saveDestinationCalls = 0;
+
   final Map<StreamPlatform, StreamDestination> destinations = {
     for (final p in StreamPlatform.values)
       p: StreamDestination(
@@ -161,6 +162,7 @@ final class InMemoryDestinationStorage implements DestinationStorage {
 
   @override
   Future<void> saveDestination(StreamDestination destination) async {
+    saveDestinationCalls += 1;
     destinations[destination.platform] = destination;
   }
 
@@ -209,26 +211,30 @@ void main() {
       );
     });
 
-    test('usa RTMPS porta 443 como padrão no YouTube e limpa espaços/URL duplicada na chave', () {
-      expect(
-        StreamPlatform.youtube.defaultServerUrl,
-        'rtmps://a.rtmps.youtube.com:443/live2',
-      );
-      expect(
-        RtmpUrlBuilder.buildFullEndpoint(
-          serverUrl: StreamPlatform.youtube.defaultServerUrl,
-          streamKey: ' abcd-1234 \n efgh-5678 ',
-        ),
-        'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234efgh-5678',
-      );
-      expect(
-        RtmpUrlBuilder.buildFullEndpoint(
-          serverUrl: StreamPlatform.youtube.defaultServerUrl,
-          streamKey: 'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234-efgh-5678',
-        ),
-        'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234-efgh-5678',
-      );
-    });
+    test(
+      'usa RTMPS porta 443 como padrão no YouTube e limpa espaços/URL duplicada na chave',
+      () {
+        expect(
+          StreamPlatform.youtube.defaultServerUrl,
+          'rtmps://a.rtmps.youtube.com:443/live2',
+        );
+        expect(
+          RtmpUrlBuilder.buildFullEndpoint(
+            serverUrl: StreamPlatform.youtube.defaultServerUrl,
+            streamKey: ' abcd-1234 \n efgh-5678 ',
+          ),
+          'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234efgh-5678',
+        );
+        expect(
+          RtmpUrlBuilder.buildFullEndpoint(
+            serverUrl: StreamPlatform.youtube.defaultServerUrl,
+            streamKey:
+                'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234-efgh-5678',
+          ),
+          'rtmps://a.rtmps.youtube.com:443/live2/abcd-1234-efgh-5678',
+        );
+      },
+    );
   });
 
   testWidgets('Modo Dual PiP permite inverter câmeras e iniciar live', (
@@ -237,6 +243,7 @@ void main() {
     tester.view.physicalSize = const Size(1180, 820);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
 
     final engine = FakeStreamEngine(supportsDual: true);
     final storage = InMemoryDestinationStorage();
@@ -267,6 +274,7 @@ void main() {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
 
     final engine = FakeStreamEngine(supportsDual: false);
     final storage = InMemoryDestinationStorage();
@@ -282,42 +290,129 @@ void main() {
     expect(find.text('Alternar para Frontal (Hot-Swap)'), findsOneWidget);
   });
 
-  testWidgets('Adapta retrato e paisagem na live e evita recriar preview ao vivo', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
+  testWidgets(
+    'Adapta retrato e paisagem na live e evita recriar preview ao vivo',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
-    final engine = FakeStreamEngine(supportsDual: true);
-    final storage = InMemoryDestinationStorage();
+      final engine = FakeStreamEngine(supportsDual: true);
+      final storage = InMemoryDestinationStorage();
 
-    await tester.pumpWidget(YourLiveApp(engine: engine, storage: storage));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
+      await tester.pumpWidget(YourLiveApp(engine: engine, storage: storage));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.textContaining('9:16'), findsOneWidget);
+      expect(find.textContaining('9:16'), findsOneWidget);
 
-    // Simula girar o aparelho para paisagem (deitado)
-    tester.view.physicalSize = const Size(844, 390);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 220));
+      // Simula girar o aparelho para paisagem (deitado)
+      tester.view.physicalSize = const Size(844, 390);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 220));
 
-    expect(find.textContaining('16:9'), findsOneWidget);
+      expect(find.textContaining('16:9'), findsOneWidget);
 
-    await tester.tap(find.text('Iniciar Live'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('Iniciar Live'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
 
-    expect(engine.lastBroadcastLandscape, isTrue);
-    expect(engine.lastBroadcastWidth, 1280);
-    expect(engine.lastBroadcastHeight, 720);
+      expect(engine.lastBroadcastLandscape, isTrue);
+      expect(engine.lastBroadcastWidth, 1280);
+      expect(engine.lastBroadcastHeight, 720);
 
-    // Girar durante a live não deve recriar a superfície EGL de preview
-    final callsBeforeRotate = engine.previewInitCalls;
-    tester.view.physicalSize = const Size(390, 844);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(engine.previewInitCalls, callsBeforeRotate);
+      // Girar durante a live não deve recriar a superfície EGL de preview
+      final callsBeforeRotate = engine.previewInitCalls;
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(engine.previewInitCalls, callsBeforeRotate);
+    },
+  );
+
+  group('SettingsSheet P0 Stabilization', () {
+    testWidgets(
+      'anexa scrollController da DraggableScrollableSheet e aplica debounce + flush na Stream Key',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final engine = FakeStreamEngine(supportsDual: true);
+        final storage = InMemoryDestinationStorage();
+
+        await tester.pumpWidget(YourLiveApp(engine: engine, storage: storage));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Abre a bottom sheet compacta (< 700dp -> DraggableScrollableSheet)
+        await tester.tap(
+          find.byTooltip('Destinos RTMP, Stream Key e Qualidade'),
+        );
+        await tester.pumpAndSettle();
+
+        final sheet = tester.widget<SettingsSheet>(find.byType(SettingsSheet));
+        final listView = tester.widget<ListView>(
+          find.descendant(
+            of: find.byType(SettingsSheet),
+            matching: find.byType(ListView),
+          ),
+        );
+        expect(sheet.scrollController, isNotNull);
+        expect(listView.controller, same(sheet.scrollController));
+        expect(sheet.scrollController!.hasClients, isTrue);
+
+        // Digitação rápida não deve gravar no Keystore a cada tecla antes de 400ms
+        final keyField = find.widgetWithText(
+          TextField,
+          'Stream Key (YouTube)',
+        );
+        await tester.enterText(keyField, 'yt-step-1');
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.enterText(keyField, 'yt-step-2');
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(storage.saveDestinationCalls, 0);
+
+        // Após os 400ms de debounce, grava uma única vez
+        await tester.pump(const Duration(milliseconds: 410));
+        expect(storage.saveDestinationCalls, 1);
+        expect(
+          storage.destinations[StreamPlatform.youtube]!.streamKey,
+          'yt-step-2',
+        );
+
+        // Flush imediato ao trocar de plataforma antes do debounce expirar
+        await tester.enterText(keyField, 'yt-before-switch');
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(storage.saveDestinationCalls, 1);
+
+        await tester.tap(find.widgetWithText(ChoiceChip, 'Twitch'));
+        await tester.pumpAndSettle();
+        expect(storage.saveDestinationCalls, 2);
+        expect(
+          storage.destinations[StreamPlatform.youtube]!.streamKey,
+          'yt-before-switch',
+        );
+
+        // Flush imediato ao fechar o modal antes do debounce expirar
+        final twitchKeyField = find.widgetWithText(
+          TextField,
+          'Stream Key (Twitch)',
+        );
+        await tester.enterText(twitchKeyField, 'twitch-key-on-close');
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(storage.saveDestinationCalls, 2);
+
+        await tester.tap(find.byIcon(Icons.close_rounded));
+        await tester.pumpAndSettle();
+        expect(storage.saveDestinationCalls, 3);
+        expect(
+          storage.destinations[StreamPlatform.twitch]!.streamKey,
+          'twitch-key-on-close',
+        );
+      },
+    );
   });
 }
