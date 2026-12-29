@@ -98,7 +98,7 @@ flowchart LR
         BackOES["SurfaceTexture OES #0"]
         FrontOES["SurfaceTexture OES #1"]
         Shader["Compositor GLSL\n(Center-Crop + Rotação + SDF PiP)"]
-        PreviewSurf["EGLSurface #1\n(Flutter SurfaceTextureEntry)"]
+        PreviewSurf["EGLSurface #1\n(Flutter SurfaceProducer)"]
         EncoderSurf["EGLSurface #2\n(CompositorVideoSource)"]
     end
 
@@ -137,10 +137,9 @@ Em vez de adivinhar se o dispositivo suporta abrir duas câmeras ao mesmo tempo,
 
 Manter Camera2 e OpenGL na mesma thread elimina *locks* pesados e corridas de concorrência em `SurfaceTexture.updateTexImage()`.
 
-A cada ciclo do *frame pacer* (`1000 / targetFps` ms):
-1. As texturas OES (`GL_TEXTURE_EXTERNAL_OES`) que receberam novos quadros dos sensores são atualizadas uma única vez na GPU (`updateTexImage()` + `getTransformMatrix()`).
-2. Se o aplicativo está visível em primeiro plano (`!appInBackground`), o contexto EGL torna atual a `previewEglSurface` (conectada ao `TextureRegistry` do Flutter) e desenha a cena composta.
-3. Se uma transmissão está ativa, o mesmo contexto EGL torna atual a `encoderEglSurface` (conectada ao `CompositorVideoSource` do `RootEncoder`), desenha a exata mesma cena, carimba o timestamp monotônico de hardware via `EGLExt.eglPresentationTimeANDROID(..., System.nanoTime())` e executa `eglSwapBuffers`.
+A cada ciclo monotônico do *frame pacer* (`1_000_000_000 / targetFps` ns):
+1. Se o aplicativo está visível em primeiro plano (`!appInBackground`) e há novo quadro ou atualização de PiP/rotação, o contexto EGL torna atual a `previewEglSurface` (conectada ao `TextureRegistry.SurfaceProducer` do Flutter, compatível com Impeller/Vulkan), atualiza as texturas OES (`GL_TEXTURE_EXTERNAL_OES`) pendentes uma única vez na GPU (`updateTexImage()` + `getTransformMatrix()`), desenha a cena composta e executa `eglSwapBuffers`.
+2. Se uma transmissão está ativa, o mesmo contexto EGL alterna uma única vez para a `encoderEglSurface` (conectada ao `CompositorVideoSource` do `RootEncoder`, atualizando OES ali mesmo quando em background), desenha a exata mesma cena, carimba o timestamp monotônico de hardware via `EGLExt.eglPresentationTimeANDROID(..., System.nanoTime())` e executa `eglSwapBuffers`.
 
 **Resultado:** o que o criador vê na tela do app é **100% WYSIWYG (pixel-idêntico)** ao que está sendo codificado em H.264, utilizando **apenas um único encoder de vídeo de hardware**.
 
@@ -184,7 +183,7 @@ O código Dart segue princípios de **Clean Architecture pragmática** com inje�
 - **`core/`**: Design System de estúdio (`AppColors`, `AppSpacing` em grid estrito de `8px`, `AppTheme`), utilitários de responsividade (`AdaptiveMetrics` / `WindowWidthClass`) e construtor/validador seguro de URLs RTMP/RTMPS (`RtmpUrlBuilder`).
 - **`domain/`**: Modelos imutáveis puros (`StreamPlatform`, `StreamDestination`, `StreamConfig`, `CameraMode`, `PipLayoutConfig`, `DeviceCameraCapabilities`, `BroadcastPhase`, `EngineTelemetryEvent`) e contratos abstratos (`StreamOutputEngine`, `DestinationStorage`).
 - **`data/`**: Implementações concretas para Android (`AndroidRootEncoderEngine` via canais nativos e `SecureDestinationStorage` via `FlutterSecureStorage` + `SharedPreferences`).
-- **`presentation/`**: Gerenciamento de estado reativo e enxuto com `LiveController` (`ChangeNotifier` + `ListenableBuilder`, zero geração de código ou magia global) e widgets modulares adaptativos.
+- **`presentation/`**: Gerenciamento de estado reativo e enxuto com `LiveController` (`ChangeNotifier` para transições estruturais + `ValueNotifier`s granulares `elapsedNotifier`, `bitrateNotifier` e `pipLayoutNotifier` para métricas 1Hz e arraste PiP 60Hz sem rebuilds globais) e widgets modulares adaptativos.
 
 ### 4.2. Máquina de Estados da Transmissão e Reconexão
 
@@ -218,7 +217,6 @@ abstract interface class StreamOutputEngine {
     required List<StreamDestination> destinations,
     required StreamConfig config,
     required bool isLandscape,
-    required int displayRotationDegrees,
   });
   // ...
 }
@@ -236,7 +234,7 @@ Para habilitar **Multistream simultâneo** (ex.: YouTube + Twitch + Kick ao mesm
 
 | Plataforma | URL Padrão (RTMPS Seguro — TLS) | Alternativa RTMP Padrão | Particularidades Tratadas |
 | :--- | :--- | :--- | :--- |
-| **YouTube** | `rtmps://a.rtmps.youtube.com/live2` | `rtmp://a.rtmp.youtube.com/live2` | Chave obrigatória; chips rápidos para alternar entre porta `443` (RTMPS) e `1935` (RTMP). |
+| **YouTube** | `rtmps://a.rtmps.youtube.com:443/live2` | `rtmp://a.rtmp.youtube.com/live2` | Chave obrigatória; chips rápidos para alternar entre porta `443` (RTMPS) e `1935` (RTMP). |
 | **Twitch** | `rtmps://ingest.global-contribute.live-video.net:443/app` | `rtmp://live.twitch.tv/app` | Chave obrigatória; roteamento automático global via ingest IVS/Twitch. |
 | **Kick** | `rtmps://fa723fc1b171.global-contribute.live-video.net:443/app` | *(Somente RTMPS 443)* | Kick utiliza Amazon IVS com URL RTMPS específica do painel do criador; campo editável e persistido individualmente. |
 | **Customizado** | `rtmps://` | `rtmp://` | Aceita qualquer servidor compatível (OBS Relay, SRS, MediaMTX, Wowza); *Stream Key* opcional caso já embutida na URL. |
@@ -244,9 +242,9 @@ Para habilitar **Multistream simultâneo** (ex.: YouTube + Twitch + Kick ao mesm
 ### Proteção das Stream Keys
 
 Uma *Stream Key* equivale a uma senha de publicação direta no canal do criador. O YourLive aplica três barreiras de proteção:
-1. **Criptografia em Repouso:** cada plataforma tem sua chave gravada separadamente via `flutter_secure_storage` (`dest.<platform>.stream_key_secret`), protegida por chaves criptográficas no **Android Keystore**, enquanto URLs públicas e preferências de vídeo ficam em `SharedPreferences`.
+1. **Criptografia em Repouso e Isolamento de Backup:** cada plataforma tem sua chave gravada separadamente via `flutter_secure_storage` (`dest.<platform>.stream_key_secret`, com `AndroidOptions(resetOnError: true)` e debounce de escrita de `400ms` + flush imediato ao trocar aba/fechar), protegida por chaves criptográficas no **Android Keystore** e blindada contra corrupção de restauração via `android:allowBackup="false"` e `dataExtractionRules`, enquanto URLs públicas e preferências de vídeo ficam em `SharedPreferences`.
 2. **UI Protegida:** o campo de chave utiliza máscara por padrão (`obscureText`), desabilita sugestões/autocorreção do teclado (`enableSuggestions: false`, `autocorrect: false` — evitando que o teclado memorize a chave no dicionário pessoal) e oferece botão de colagem rápida da área de transferência.
-3. **Sanitização de Erros e Logs:** tanto `RtmpUrlBuilder.maskEndpoint` (no Dart) quanto `StreamSessionCoordinator.sanitizeErrorReason` (no Kotlin) removem e mascaram a URL completa e o sufixo secreto de qualquer mensagem de erro de socket antes de enviá-la à interface ou logs.
+3. **Sanitização de Erros e Logs:** tanto `RtmpUrlBuilder.maskEndpoint` / `RtmpUrlBuilder.sanitizeErrorText` (no Dart) quanto `StreamingPureMath.sanitizeErrorReason` (no Kotlin) removem e mascaram a URL completa e o sufixo secreto de qualquer mensagem de erro de socket antes de enviá-la à interface ou logs.
 
 ---
 
@@ -280,17 +278,17 @@ A comunicação entre Flutter e Kotlin é estritamente tipada e concentrada em d
 
 | Método | Argumentos Principais | Retorno | Responsabilidade |
 | :--- | :--- | :--- | :--- |
-| `ensurePermissions` | — | `bool` | Solicita `CAMERA`, `RECORD_AUDIO` e `POST_NOTIFICATIONS` (API 33+) em runtime. |
-| `initializeOrUpdatePreview` | `width`, `height`, `fps`, `preferredMode`, `pipLayout` | `Map` (`textureId`, `capabilities`, `activeMode`, `previewWidth`, `previewHeight`, `effectiveCaptureNote`) | Inspeciona `Camera2`, cria/reutiliza `SurfaceTextureEntry` da GPU e inicia/reconfigura o compositor OpenGL. |
+| `ensurePermissions` | — | `bool` | Solicita `CAMERA`, `RECORD_AUDIO` e `POST_NOTIFICATIONS` (API 33+, sem re-disparo infinito caso notificações sejam recusadas) em runtime. |
+| `initializeOrUpdatePreview` | `width`, `height`, `fps`, `preferredMode`, `pipLayout` | `Map` (`textureId`, `capabilities`, `activeMode`, `previewWidth`, `previewHeight`, `effectiveCaptureNote`) | Inspeciona `Camera2`, cria/reutiliza `TextureRegistry.SurfaceProducer` (com callback de ciclo de vida Impeller/Vulkan) e inicia/reconfigura o compositor OpenGL. |
 | `startBroadcast` | `url`, `platformLabel`, `width`, `height`, `fps`, `videoBitrateBps`, `audioBitrateBps`, `audioSampleRate`, `stereo` | `void` | Promove `StreamingForegroundService` (`camera\|microphone` + WakeLock), prepara encoders H.264/AAC e conecta via RTMP/RTMPS. |
 | `stopBroadcast` | — | `void` | Encerra socket e encoders, desanexa superfície de encode mantendo preview local vivo e encerra o Foreground Service. |
 | `setCameraMode` | `mode` (`"dual"`, `"back"`, `"front"`) | `String` (modo efetivo) | Executa troca ao vivo de modo/lente sem reiniciar o encoder H.264. |
 | `updatePipLayout` | `isFrontInPip`, `normX`, `normY`, `scale`, `mirrorFront` | `void` | Atualiza estado do PiP em tempo real na `DualCamGlThread`. |
 | `setMicrophoneMuted` | `muted` (`bool`) | `void` | Silencia ou reativa captura PCM no `MicrophoneSource`. |
 | `updateVideoBitrate` | `videoBitrateBps` (`int`) | `void` | Ajusta bitrate H.264 em tempo real (`setVideoBitrateOnFly`). |
-| `setAppInBackground` | `inBackground` (`bool`) | `void` | Pausa ou retoma `eglSwapBuffers` do preview UI preservando o encode da live. |
+| `setAppInBackground` | `inBackground` (`bool`) | `void` | Pausa ou retoma `eglSwapBuffers` do preview UI preservando o encode da live e reconciliando câmeras desconectadas ao retomar. |
 | `setKeepScreenOn` | `enabled` (`bool`) | `void` | Ativa ou limpa `FLAG_KEEP_SCREEN_ON` na janela da `MainActivity`. |
-| `disposeEngine` | — | `void` | Encerra transmissão, fecha câmeras, destrói contexto EGL e libera `SurfaceTextureEntry`. |
+| `disposeEngine` | — | `void` | Encerra transmissão, fecha câmeras, destrói shaders/texturas/contexto EGL e libera `SurfaceProducer`. |
 
 ### `EventChannel`: `com.yourlive.app/stream_events`
 
@@ -306,21 +304,28 @@ Fluxo assíncrono enviado da camada Kotlin (`StreamSessionCoordinator`) para o F
 
 ```text
 yourLive/
+├── .github/workflows/
+│   └── ci.yml                                       # Pipeline GitHub Actions (flutter analyze, flutter test e JUnit Kotlin)
 ├── android/
 │   ├── build.gradle.kts                             # Repositórios Google, MavenCentral e JitPack
 │   ├── settings.gradle.kts                          # AGP 9.3.1 + Kotlin 2.4.20
 │   └── app/
-│       ├── build.gradle.kts                         # compileSdk = 37, targetSdk = 37, minSdk = 29, RootEncoder 2.8.2
-│       └── src/main/
-│           ├── AndroidManifest.xml                  # Permissões API 37, Activity adaptativa e StreamingForegroundService
-│           └── kotlin/com/yourlive/your_live/
-│               ├── MainActivity.kt                  # Registro dos canais Flutter, TextureRegistry, permissões e WakeLock UI
-│               └── streaming/
-│                   ├── CameraConcurrencyInspector.kt # Auditoria Camera2 (getConcurrentCameraIds, lentes wide, tamanhos/FPS)
-│                   ├── DualCameraGlCompositor.kt    # Compositor EGL14 / OpenGL ES 2.0 Dual-Surface + Shaders SDF PiP
-│                   ├── CompositorVideoSource.kt     # VideoSource customizado plugado ao GenericStream do RootEncoder
-│                   ├── StreamSessionCoordinator.kt  # Singleton de sessão RTMP/RTMPS, reconexão, bitrate, mute e telemetria
-│                   └── StreamingForegroundService.kt # ForegroundService (camera|microphone), Notificação e PARTIAL_WAKE_LOCK
+│       ├── build.gradle.kts                         # compileSdk = 37, targetSdk = 37, R8/ProGuard release + signing condicional
+│       ├── proguard-rules.pro                       # Regras R8 protegendo RootEncoder, Keystore e ponte nativa
+│       ├── src/main/
+│       │   ├── AndroidManifest.xml                  # Permissões API 37, allowBackup=false, Activity adaptativa e Service
+│       │   ├── res/xml/data_extraction_rules.xml    # Exclusão de backup/transferência D2D para proteção do Keystore
+│       │   └── kotlin/com/yourlive/your_live/
+│       │       ├── MainActivity.kt                  # Registro dos canais Flutter, SurfaceProducer, permissões e WakeLock UI
+│       │       └── streaming/
+│       │           ├── CameraConcurrencyInspector.kt # Auditoria Camera2 (getConcurrentCameraIds, lentes wide, tamanhos/FPS)
+│       │           ├── DualCameraGlCompositor.kt    # Compositor EGL14 / OpenGL ES 2.0 Dual-Surface + Shaders SDF PiP
+│       │           ├── CompositorVideoSource.kt     # VideoSource customizado plugado ao GenericStream do RootEncoder
+│       │           ├── StreamSessionCoordinator.kt  # Coordenador thread-safe de sessão RTMP/RTMPS, reconexão e telemetria
+│       │           ├── StreamingForegroundService.kt # ForegroundService START_NOT_STICKY (camera|microphone) e WakeLock
+│       │           └── StreamingPureMath.kt         # Helpers puros de sanitização, seleção de captura, crop e frame pacing
+│       └── src/test/kotlin/com/yourlive/your_live/streaming/
+│           └── StreamingPureMathTest.kt             # Testes unitários Kotlin na JVM (JUnit 4)
 ├── lib/
 │   ├── main.dart                                    # Bootstrap edge-to-edge sem travar orientação do sistema
 │   ├── app.dart                                     # Injeção de dependências (Engine + Storage -> LiveController)
@@ -329,7 +334,7 @@ yourLive/
 │   │   │   └── app_theme.dart                       # Tokens visuais OLED, cores de status/plataformas e grid 8px
 │   │   └── utils/
 │   │       ├── responsive_layout.dart               # WindowWidthClass (Compact, Medium, Expanded) e AdaptiveMetrics
-│   │       └── rtmp_url_builder.dart                # Validação, concatenação limpa e mascaramento de Stream Keys
+│   │       └── rtmp_url_builder.dart                # Validação, concatenação limpa, mascaramento e sanitização de erros
 │   ├── domain/
 │   │   ├── interfaces/
 │   │   │   ├── destination_storage.dart             # Contrato de persistência segura
@@ -344,19 +349,20 @@ yourLive/
 │   │   ├── engine/
 │   │   │   └── android_root_encoder_engine.dart     # Cliente Flutter dos canais nativos Kotlin
 │   │   └── storage/
-│   │       └── secure_destination_storage.dart      # Criptografia Android Keystore + SharedPreferences
+│   │       └── secure_destination_storage.dart      # Criptografia Android Keystore (resetOnError) + SharedPreferences em cache
 │   └── presentation/
 │       ├── controllers/
-│       │   └── live_controller.dart                 # Máquina de estados, cronômetro, hot-swap, PiP e ciclo de vida
+│       │   └── live_controller.dart                 # Máquina de estados, ValueNotifiers granulares, hot-swap e ciclo de vida
 │       ├── screens/
 │       │   └── live_studio_screen.dart              # Layout adaptativo principal (Coluna Compacta vs. Studio Deck Lateral)
 │       └── widgets/
-│           ├── camera_preview_surface.dart          # Renderização GPU Texture + gesto de arrastar/inverter sobre o PiP
-│           ├── live_hud_overlay.dart                # Status pulsante, tempo, bitrate real, mic, plataforma e alertas
-│           ├── settings_sheet.dart                  # Modal/BottomSheet adaptativo de destinos, chaves e codificação
+│           ├── camera_preview_surface.dart          # Renderização GPU Texture + gesto 60Hz de arrastar/inverter sobre o PiP
+│           ├── live_hud_overlay.dart                # Status pulsante sob demanda, tempo, bitrate real, mic e alertas
+│           ├── settings_sheet.dart                  # Modal/BottomSheet com scroll acoplado e debounce de escrita no Keystore
 │           └── studio_controls_bar.dart             # Barra/Deck de controle de modos Dual/Single, cantos PiP, mic e Live CTA
 ├── test/
-│   └── widget_test.dart                             # Testes unitários e de widget (RTMPS, Dual PiP, Tablet Deck e Fallback)
+│   ├── live_controller_test.dart                    # Testes unitários de reconexão, sanitização, mute, bitrate e notifiers
+│   └── widget_test.dart                             # Testes de widget (RTMPS, Dual PiP, rotação em live e SettingsSheet)
 └── pubspec.yaml                                     # Dependências enxutas: material_ui, flutter_secure_storage, shared_preferences
 ```
 
@@ -379,8 +385,9 @@ flutter pub get
 # 2. Validar análise estática (zero avisos/erros)
 flutter analyze
 
-# 3. Executar suíte de testes unitários e de interface adaptativa
+# 3. Executar suíte de testes unitários e de interface adaptativa (Dart + Kotlin JVM)
 flutter test
+cd android; ./gradlew testDebugUnitTest; cd ..
 
 # 4. Executar diretamente em um Galaxy S25 FE ou Galaxy Tab S10 Lite conectado (USB ou Wireless Debugging)
 flutter run
