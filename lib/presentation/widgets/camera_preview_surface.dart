@@ -66,12 +66,6 @@ class CameraPreviewSurface extends StatelessWidget {
         final offsetX = (viewW - frameW) / 2;
         final offsetY = (viewH - frameH) / 2;
 
-        final pip = controller.pipLayout;
-        final pipW = frameW * pip.scale;
-        final pipH = frameH * pip.scale;
-        final pipLeft = offsetX + (pip.normX * frameW);
-        final pipTop = offsetY + (pip.normY * frameH);
-
         return ClipRect(
           child: Stack(
             fit: StackFit.expand,
@@ -89,71 +83,81 @@ class CameraPreviewSurface extends StatelessWidget {
               ),
 
               // Guia interativa sutil sobre a janela PiP no modo Dual Camera:
-              // permite arrastar livremente com o dedo ou tocar duas vezes para inverter.
+              // isolada em ValueListenableBuilder para arraste 60Hz sem rebuild da Texture/Scaffold.
               if (controller.cameraMode == CameraMode.dualPip &&
                   frameW > 0 &&
                   frameH > 0)
-                Positioned(
-                  left: pipLeft,
-                  top: pipTop,
-                  width: pipW,
-                  height: pipH,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onDoubleTap: controller.swapPipCameras,
-                    onPanUpdate: (details) {
-                      controller.dragPipByNormalizedDelta(
-                        details.delta.dx / frameW,
-                        details.delta.dy / frameH,
-                      );
-                    },
-                    onPanEnd: (_) => controller.commitPipDrag(),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.18),
-                          width: 1,
-                        ),
-                      ),
-                      child: Align(
-                        alignment: Alignment.topRight,
-                        child: Padding(
-                          padding: const EdgeInsets.all(6),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 3,
+                ValueListenableBuilder<PipLayoutConfig>(
+                  valueListenable: controller.pipLayoutNotifier,
+                  builder: (context, pip, _) {
+                    final pipW = frameW * pip.scale;
+                    final pipH = frameH * pip.scale;
+                    final pipLeft = offsetX + (pip.normX * frameW);
+                    final pipTop = offsetY + (pip.normY * frameH);
+
+                    return Positioned(
+                      left: pipLeft,
+                      top: pipTop,
+                      width: pipW,
+                      height: pipH,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onDoubleTap: controller.swapPipCameras,
+                        onPanUpdate: (details) {
+                          controller.dragPipByNormalizedDelta(
+                            details.delta.dx / frameW,
+                            details.delta.dy / frameH,
+                          );
+                        },
+                        onPanEnd: (_) => controller.commitPipDrag(),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.18),
+                              width: 1,
                             ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.55),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(
-                                  Icons.drag_indicator_rounded,
-                                  size: 12,
-                                  color: Colors.white70,
+                          ),
+                          child: Align(
+                            alignment: Alignment.topRight,
+                            child: Padding(
+                              padding: const EdgeInsets.all(6),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 3,
                                 ),
-                                const SizedBox(width: 2),
-                                Text(
-                                  pip.isFrontInPip ? 'FRONT' : 'REAR',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 9,
-                                    fontWeight: FontWeight.w700,
-                                    letterSpacing: 0.5,
-                                  ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.55),
+                                  borderRadius: BorderRadius.circular(6),
                                 ),
-                              ],
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      Icons.drag_indicator_rounded,
+                                      size: 12,
+                                      color: Colors.white70,
+                                    ),
+                                    const SizedBox(width: 2),
+                                    Text(
+                                      pip.isFrontInPip ? 'FRONT' : 'REAR',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 ),
             ],
           ),

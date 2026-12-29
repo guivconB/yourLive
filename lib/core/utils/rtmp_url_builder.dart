@@ -5,6 +5,10 @@ abstract final class RtmpUrlBuilder {
     r'^rtmps?://[^\s/$.?#].[^\s]*$',
     caseSensitive: false,
   );
+  static final RegExp _inlineEndpointSecretRegex = RegExp(
+    r'(rtmps?://[^/\s]+/[^/\s]+/)([^\s"' "'" r']+)',
+    caseSensitive: false,
+  );
 
   /// Valida se a URL base inicia com `rtmp://` ou `rtmps://` e possui host válido.
   static String? validateServerUrl(String rawUrl) {
@@ -73,5 +77,62 @@ abstract final class RtmpUrlBuilder {
     if (key.length <= 4) return '$cleanUrl/••••';
     final suffix = key.substring(key.length - 4);
     return '$cleanUrl/••••••••$suffix';
+  }
+
+  /// Sanitiza mensagens de exceção para exibição na UI, removendo qualquer ocorrência
+  /// da URL completa ou da Stream Key privada.
+  static String sanitizeErrorText(
+    String rawError, {
+    required String serverUrl,
+    required String streamKey,
+    int maxLength = 180,
+  }) {
+    var cleaned = rawError.trim();
+    if (cleaned.isEmpty) return '';
+
+    for (final prefix in const [
+      'Exception: ',
+      'Bad state: ',
+      'Invalid argument(s): ',
+      'Unsupported operation: ',
+    ]) {
+      if (cleaned.startsWith(prefix)) {
+        cleaned = cleaned.substring(prefix.length).trim();
+      }
+    }
+
+    final full = buildFullEndpoint(serverUrl: serverUrl, streamKey: streamKey);
+    final masked = maskEndpoint(serverUrl: serverUrl, streamKey: streamKey);
+    if (full.isNotEmpty && streamKey.trim().isNotEmpty) {
+      cleaned = cleaned.replaceAll(
+        RegExp(RegExp.escape(full), caseSensitive: false),
+        masked,
+      );
+    }
+
+    final trimmedKey = streamKey.trim();
+    final compactKey = streamKey.replaceAll(RegExp(r'\s+'), '');
+    for (final secret in {trimmedKey, compactKey}) {
+      if (secret.isEmpty) continue;
+      cleaned = cleaned.replaceAll('/$secret', '/••••');
+      if (secret.length >= 4) {
+        cleaned = cleaned.replaceAll(secret, '••••••••');
+      }
+    }
+
+    cleaned = cleaned.replaceAllMapped(_inlineEndpointSecretRegex, (match) {
+      final base = match.group(1)!;
+      final token = match.group(2)!;
+      if (token.contains('••••') || token == '***') {
+        return match.group(0)!;
+      }
+      return '$base••••';
+    });
+
+    cleaned = cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (cleaned.length > maxLength) {
+      return '${cleaned.substring(0, maxLength - 1)}…';
+    }
+    return cleaned;
   }
 }

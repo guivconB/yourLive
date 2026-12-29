@@ -44,7 +44,6 @@ abstract interface class StreamOutputEngine {
     required CameraMode preferredMode,
     required PipLayoutConfig pipLayout,
     required bool isLandscape,
-    required int displayRotationDegrees,
   });
 
   /// Inicia a transmissão ao vivo (promove o `StreamingForegroundService` com `camera|microphone` + WakeLock).
@@ -53,7 +52,6 @@ abstract interface class StreamOutputEngine {
     required List<StreamDestination> destinations,
     required StreamConfig config,
     required bool isLandscape,
-    required int displayRotationDegrees,
   });
 
   /// Encerra a transmissão ao vivo e rebaixa o Foreground Service mantendo o preview local ativo.

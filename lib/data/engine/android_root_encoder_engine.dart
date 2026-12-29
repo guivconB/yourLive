@@ -51,7 +51,6 @@ final class AndroidRootEncoderEngine implements StreamOutputEngine {
     required CameraMode preferredMode,
     required PipLayoutConfig pipLayout,
     required bool isLandscape,
-    required int displayRotationDegrees,
   }) async {
     final raw = await _methodChannel.invokeMapMethod<Object?, Object?>(
       'initializeOrUpdatePreview',
@@ -59,7 +58,6 @@ final class AndroidRootEncoderEngine implements StreamOutputEngine {
         ...config.toMap(isLandscape: isLandscape),
         'preferredMode': preferredMode.id,
         'pipLayout': pipLayout.toMap(),
-        'displayRotationDegrees': displayRotationDegrees,
       },
     );
 
@@ -90,7 +88,6 @@ final class AndroidRootEncoderEngine implements StreamOutputEngine {
     required List<StreamDestination> destinations,
     required StreamConfig config,
     required bool isLandscape,
-    required int displayRotationDegrees,
   }) async {
     final activeDestinations = destinations.where((d) => d.enabled).toList();
     if (activeDestinations.isEmpty) {
@@ -107,7 +104,6 @@ final class AndroidRootEncoderEngine implements StreamOutputEngine {
       'url': primary.fullEndpoint,
       'platformLabel': primary.platform.label,
       ...config.toMap(isLandscape: isLandscape),
-      'displayRotationDegrees': displayRotationDegrees,
     });
   }
 

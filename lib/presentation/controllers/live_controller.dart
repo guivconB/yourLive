@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import '../../core/utils/rtmp_url_builder.dart';
 import '../../domain/interfaces/destination_storage.dart';
 import '../../domain/interfaces/stream_output_engine.dart';
 import '../../domain/models/camera_mode.dart';
@@ -13,13 +15,26 @@ import '../../domain/models/stream_telemetry.dart';
 /// Controlador central do estúdio de transmissão (`ChangeNotifier` limpo e testável).
 /// Orquestra permissões, preview Dual/Single Camera, persistência segura e ciclo RTMP/RTMPS.
 final class LiveController extends ChangeNotifier {
-  LiveController({required this._engine, required this._storage});
+  LiveController({required StreamOutputEngine engine, required DestinationStorage storage})
+    : _engine = engine,
+      _storage = storage;
 
   final StreamOutputEngine _engine;
   final DestinationStorage _storage;
 
+  /// Notifiers granulares para métricas de alta frequência (1Hz relógio/bitrate e 60Hz PiP),
+  /// evitando rebuild global do `Scaffold` a cada segundo ou toque de arraste.
+  final ValueNotifier<Duration> elapsedNotifier = ValueNotifier<Duration>(
+    Duration.zero,
+  );
+  final ValueNotifier<int> bitrateNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<PipLayoutConfig> pipLayoutNotifier =
+      ValueNotifier<PipLayoutConfig>(const PipLayoutConfig());
+
   StreamSubscription<EngineTelemetryEvent>? _telemetrySub;
   final Stopwatch _liveStopwatch = Stopwatch();
+  final Stopwatch _pipEngineThrottleWatch = Stopwatch();
+  final Stopwatch _bitrateEngineThrottleWatch = Stopwatch();
   Timer? _clockTimer;
   Timer? _geometryDebounce;
 
@@ -32,22 +47,19 @@ final class LiveController extends ChangeNotifier {
   int _previewWidth = 1280;
   int _previewHeight = 720;
   bool _lastKnownLandscape = true;
-  int _lastDisplayRotationDegrees = 0;
 
   DeviceCameraCapabilities _capabilities =
       const DeviceCameraCapabilities.unknown();
   CameraMode _cameraMode = CameraMode.dualPip;
-  PipLayoutConfig _pipLayout = const PipLayoutConfig();
   StreamConfig _streamConfig = const StreamConfig();
+  int _lastSentEngineBitrateKbps = 4000;
 
   StreamPlatform _selectedPlatform = StreamPlatform.youtube;
   final Map<StreamPlatform, StreamDestination> _destinations = {};
 
   BroadcastPhase _phase = BroadcastPhase.idle;
   bool _isMuted = false;
-  int _currentBitrateKbps = 0;
   int _reconnectAttempt = 0;
-  Duration _liveElapsed = Duration.zero;
   String? _errorMessage;
   String? _hardwareBannerNote;
   bool _dismissedDualFallbackBanner = false;
@@ -65,7 +77,7 @@ final class LiveController extends ChangeNotifier {
 
   DeviceCameraCapabilities get capabilities => _capabilities;
   CameraMode get cameraMode => _cameraMode;
-  PipLayoutConfig get pipLayout => _pipLayout;
+  PipLayoutConfig get pipLayout => pipLayoutNotifier.value;
   StreamConfig get streamConfig => _streamConfig;
   StreamPlatform get selectedPlatform => _selectedPlatform;
   StreamDestination get activeDestination =>
@@ -80,9 +92,9 @@ final class LiveController extends ChangeNotifier {
   BroadcastPhase get phase => _phase;
   bool get isLiveOrConnecting => _phase.isActiveSession;
   bool get isMuted => _isMuted;
-  int get currentBitrateKbps => _currentBitrateKbps;
+  int get currentBitrateKbps => bitrateNotifier.value;
   int get reconnectAttempt => _reconnectAttempt;
-  Duration get liveElapsed => _liveElapsed;
+  Duration get liveElapsed => elapsedNotifier.value;
   String? get errorMessage => _errorMessage;
   String? get hardwareBannerNote => _hardwareBannerNote;
   bool get coverPreview => _coverPreview;
@@ -96,22 +108,31 @@ final class LiveController extends ChangeNotifier {
             'Modo câmera única ativo com troca ao vivo.';
   }
 
-  Future<void> initialize({
-    required bool isLandscape,
-    required int displayRotationDegrees,
-  }) async {
+  Future<void> initialize({required bool isLandscape}) async {
     if (_initialized) return;
     _lastKnownLandscape = isLandscape;
-    _lastDisplayRotationDegrees = displayRotationDegrees;
 
-    // 1. Carrega preferências e chaves criptografadas de todas as plataformas
-    _selectedPlatform = await _storage.loadSelectedPlatform();
-    for (final platform in StreamPlatform.values) {
-      _destinations[platform] = await _storage.loadDestination(platform);
+    // 1. Carrega preferências e chaves criptografadas de todas as plataformas em paralelo
+    late final List<StreamDestination> loadedDestinations;
+    late final CameraMode preferredMode;
+
+    await Future.wait<void>([
+      _storage.loadSelectedPlatform().then((v) => _selectedPlatform = v),
+      Future.wait([
+        for (final platform in StreamPlatform.values)
+          _storage.loadDestination(platform),
+      ]).then((v) => loadedDestinations = v),
+      _storage.loadStreamConfig().then((v) {
+        _streamConfig = v;
+        _lastSentEngineBitrateKbps = v.clampedBitrateKbps;
+      }),
+      _storage.loadPreferredCameraMode().then((v) => preferredMode = v),
+      _storage.loadPipLayout().then((v) => pipLayoutNotifier.value = v),
+    ]);
+
+    for (final dest in loadedDestinations) {
+      _destinations[dest.platform] = dest;
     }
-    _streamConfig = await _storage.loadStreamConfig();
-    final preferredMode = await _storage.loadPreferredCameraMode();
-    _pipLayout = await _storage.loadPipLayout();
 
     // 2. Assina eventos de telemetria nativos (RootEncoder + ForegroundService)
     _telemetrySub = _engine.telemetryStream.listen(_onEngineEvent);
@@ -125,11 +146,11 @@ final class LiveController extends ChangeNotifier {
       await _configurePreviewInternal(
         preferredMode: preferredMode,
         isLandscape: isLandscape,
-        displayRotationDegrees: displayRotationDegrees,
       );
     } else {
       _phase = BroadcastPhase.error;
-      _errorMessage = 'Permissões de Câmera e Microfone são obrigatórias para iniciar o estúdio.';
+      _errorMessage =
+          'Permissões de Câmera e Microfone são obrigatórias para iniciar o estúdio.';
     }
 
     _initialized = true;
@@ -147,11 +168,11 @@ final class LiveController extends ChangeNotifier {
         await _configurePreviewInternal(
           preferredMode: preferredMode,
           isLandscape: _lastKnownLandscape,
-          displayRotationDegrees: _lastDisplayRotationDegrees,
         );
       } else {
         _phase = BroadcastPhase.error;
-        _errorMessage = 'Conceda acesso à Câmera e ao Microfone nas configurações do sistema.';
+        _errorMessage =
+            'Conceda acesso à Câmera e ao Microfone nas configurações do sistema.';
       }
     } finally {
       _isBusy = false;
@@ -159,25 +180,16 @@ final class LiveController extends ChangeNotifier {
     }
   }
 
-  /// Sincroniza rotação/geometria da janela (retrato, paisagem, Split-Screen / DeX).
+  /// Sincroniza geometria da janela (retrato, paisagem, Split-Screen / DeX).
   /// Durante uma live ativa, a UI se adapta livremente mas a geometria H.264 permanece fixa.
-  void syncDisplayGeometry({
-    required bool isLandscape,
-    required int displayRotationDegrees,
-  }) {
+  void syncDisplayGeometry({required bool isLandscape}) {
     if (!_initialized || !_hasPermissions) {
       _lastKnownLandscape = isLandscape;
-      _lastDisplayRotationDegrees = displayRotationDegrees;
       return;
     }
 
-    final changed =
-        isLandscape != _lastKnownLandscape ||
-        displayRotationDegrees != _lastDisplayRotationDegrees;
-    if (!changed) return;
-
+    if (isLandscape == _lastKnownLandscape) return;
     _lastKnownLandscape = isLandscape;
-    _lastDisplayRotationDegrees = displayRotationDegrees;
 
     if (isLiveOrConnecting) {
       // Durante a live, o compositor OpenGL já lê a rotação do display a cada frame
@@ -191,7 +203,6 @@ final class LiveController extends ChangeNotifier {
       _configurePreviewInternal(
         preferredMode: _cameraMode,
         isLandscape: _lastKnownLandscape,
-        displayRotationDegrees: _lastDisplayRotationDegrees,
       );
     });
   }
@@ -199,15 +210,13 @@ final class LiveController extends ChangeNotifier {
   Future<void> _configurePreviewInternal({
     required CameraMode preferredMode,
     required bool isLandscape,
-    required int displayRotationDegrees,
   }) async {
     try {
       final result = await _engine.initializeOrUpdatePreview(
         config: _streamConfig,
         preferredMode: preferredMode,
-        pipLayout: _pipLayout,
+        pipLayout: pipLayout,
         isLandscape: isLandscape,
-        displayRotationDegrees: displayRotationDegrees,
       );
       _textureId = result.textureId;
       _capabilities = result.capabilities;
@@ -256,63 +265,80 @@ final class LiveController extends ChangeNotifier {
 
   /// Inverte instantaneamente qual câmera fica no fundo e qual fica no PiP (0ms via OpenGL).
   Future<void> swapPipCameras() async {
-    _pipLayout = _pipLayout.copyWith(isFrontInPip: !_pipLayout.isFrontInPip);
-    _safeNotify();
-    await _engine.updatePipLayout(_pipLayout);
-    await _storage.savePipLayout(_pipLayout);
+    final next = pipLayout.copyWith(isFrontInPip: !pipLayout.isFrontInPip);
+    _setPipLayout(next);
+    await _engine.updatePipLayout(next);
+    await _storage.savePipLayout(next);
   }
 
   Future<void> selectPipCorner(PipCornerPreset preset) async {
     if (preset == PipCornerPreset.custom) return;
-    _pipLayout = _pipLayout.copyWith(
+    final next = pipLayout.copyWith(
       corner: preset,
       normX: preset.normX,
       normY: preset.normY,
     );
-    _safeNotify();
-    await _engine.updatePipLayout(_pipLayout);
-    await _storage.savePipLayout(_pipLayout);
+    _setPipLayout(next);
+    await _engine.updatePipLayout(next);
+    await _storage.savePipLayout(next);
   }
 
-  /// Move a janelinha PiP livremente pelo toque no preview e reflete na saída H.264 em tempo real.
+  /// Move a janelinha PiP livremente pelo toque no preview sem rebuild global do `Scaffold`.
   void dragPipByNormalizedDelta(double deltaNormX, double deltaNormY) {
-    final maxX = (1.0 - _pipLayout.scale - 0.02).clamp(0.1, 0.9);
-    final maxY = (1.0 - _pipLayout.scale - 0.02).clamp(0.1, 0.9);
-    final nextX = (_pipLayout.normX + deltaNormX).clamp(0.02, maxX);
-    final nextY = (_pipLayout.normY + deltaNormY).clamp(0.02, maxY);
+    final current = pipLayout;
+    final maxX = (1.0 - current.scale - 0.02).clamp(0.1, 0.9);
+    final maxY = (1.0 - current.scale - 0.02).clamp(0.1, 0.9);
+    final nextX = (current.normX + deltaNormX).clamp(0.02, maxX);
+    final nextY = (current.normY + deltaNormY).clamp(0.02, maxY);
 
-    _pipLayout = _pipLayout.copyWith(
+    final next = current.copyWith(
       corner: PipCornerPreset.custom,
       normX: nextX,
       normY: nextY,
     );
-    _safeNotify();
-    unawaited(_engine.updatePipLayout(_pipLayout));
+    _setPipLayout(next);
+    unawaited(_engine.updatePipLayout(next));
   }
 
   Future<void> commitPipDrag() async {
-    await _storage.savePipLayout(_pipLayout);
+    final latest = pipLayout;
+    await _engine.updatePipLayout(latest);
+    await _storage.savePipLayout(latest);
   }
 
-  Future<void> updatePipScale(double scale) async {
+  Future<void> updatePipScale(double scale, {bool persist = true}) async {
+    final current = pipLayout;
     final clamped = scale.clamp(0.20, 0.42);
     final maxX = (1.0 - clamped - 0.02).clamp(0.1, 0.9);
     final maxY = (1.0 - clamped - 0.02).clamp(0.1, 0.9);
-    _pipLayout = _pipLayout.copyWith(
+    final next = current.copyWith(
       scale: clamped,
-      normX: _pipLayout.normX.clamp(0.02, maxX),
-      normY: _pipLayout.normY.clamp(0.02, maxY),
+      normX: current.normX.clamp(0.02, maxX),
+      normY: current.normY.clamp(0.02, maxY),
     );
-    _safeNotify();
-    await _engine.updatePipLayout(_pipLayout);
-    await _storage.savePipLayout(_pipLayout);
+    _setPipLayout(next);
+
+    if (!persist) {
+      if (!_pipEngineThrottleWatch.isRunning ||
+          _pipEngineThrottleWatch.elapsedMilliseconds >= 24) {
+        _pipEngineThrottleWatch
+          ..reset()
+          ..start();
+        unawaited(_engine.updatePipLayout(next));
+      }
+      return;
+    }
+
+    _pipEngineThrottleWatch.stop();
+    await _engine.updatePipLayout(next);
+    await _storage.savePipLayout(next);
   }
 
   Future<void> toggleMirrorFront(bool value) async {
-    _pipLayout = _pipLayout.copyWith(mirrorFront: value);
-    _safeNotify();
-    await _engine.updatePipLayout(_pipLayout);
-    await _storage.savePipLayout(_pipLayout);
+    final next = pipLayout.copyWith(mirrorFront: value);
+    _setPipLayout(next);
+    await _engine.updatePipLayout(next);
+    await _storage.savePipLayout(next);
   }
 
   void togglePreviewFit() {
@@ -369,29 +395,44 @@ final class LiveController extends ChangeNotifier {
         );
   }
 
-  Future<void> updateStreamConfig(StreamConfig newConfig) async {
-    final bitrateChanged =
-        newConfig.clampedBitrateKbps != _streamConfig.clampedBitrateKbps;
+  Future<void> updateStreamConfig(
+    StreamConfig newConfig, {
+    bool persist = true,
+  }) async {
     final formatChanged =
         newConfig.resolution != _streamConfig.resolution ||
         newConfig.fps != _streamConfig.fps;
+    final targetBitrate = newConfig.clampedBitrateKbps;
 
     _streamConfig = newConfig;
-    await _storage.saveStreamConfig(newConfig);
+    if (persist) {
+      await _storage.saveStreamConfig(newConfig);
+    }
 
     if (isLiveOrConnecting) {
-      if (bitrateChanged) {
-        await _engine.updateVideoBitrateKbps(newConfig.clampedBitrateKbps);
+      if (targetBitrate != _lastSentEngineBitrateKbps) {
+        if (persist) {
+          _bitrateEngineThrottleWatch.stop();
+          _lastSentEngineBitrateKbps = targetBitrate;
+          await _engine.updateVideoBitrateKbps(targetBitrate);
+        } else if (!_bitrateEngineThrottleWatch.isRunning ||
+            _bitrateEngineThrottleWatch.elapsedMilliseconds >= 60) {
+          _bitrateEngineThrottleWatch
+            ..reset()
+            ..start();
+          _lastSentEngineBitrateKbps = targetBitrate;
+          unawaited(_engine.updateVideoBitrateKbps(targetBitrate));
+        }
       }
       _safeNotify();
       return;
     }
 
-    if (formatChanged && _hasPermissions) {
+    _lastSentEngineBitrateKbps = targetBitrate;
+    if (persist && formatChanged && _hasPermissions) {
       await _configurePreviewInternal(
         preferredMode: _cameraMode,
         isLandscape: _lastKnownLandscape,
-        displayRotationDegrees: _lastDisplayRotationDegrees,
       );
     } else {
       _safeNotify();
@@ -416,7 +457,8 @@ final class LiveController extends ChangeNotifier {
     _errorMessage = null;
     _phase = BroadcastPhase.connecting;
     _reconnectAttempt = 0;
-    _currentBitrateKbps = 0;
+    _setBitrateKbps(0);
+    _lastSentEngineBitrateKbps = _streamConfig.clampedBitrateKbps;
     _safeNotify();
 
     try {
@@ -428,7 +470,6 @@ final class LiveController extends ChangeNotifier {
         await _configurePreviewInternal(
           preferredMode: _cameraMode,
           isLandscape: _lastKnownLandscape,
-          displayRotationDegrees: _lastDisplayRotationDegrees,
         );
       }
 
@@ -437,12 +478,26 @@ final class LiveController extends ChangeNotifier {
         destinations: [dest],
         config: _streamConfig,
         isLandscape: _lastKnownLandscape,
-        displayRotationDegrees: _lastDisplayRotationDegrees,
       );
       return null;
     } catch (e) {
+      final rawDetail = switch (e) {
+        PlatformException(:final message, :final code) =>
+          (message != null && message.trim().isNotEmpty) ? message : code,
+        ArgumentError(:final message) => '${message ?? e}',
+        UnsupportedError(:final message) => message ?? '$e',
+        StateError(:final message) => message,
+        _ => '$e',
+      };
+      final sanitized = RtmpUrlBuilder.sanitizeErrorText(
+        rawDetail,
+        serverUrl: dest.serverUrl,
+        streamKey: dest.streamKey,
+      );
       _phase = BroadcastPhase.error;
-      _errorMessage = 'Não foi possível iniciar a transmissão.';
+      _errorMessage = sanitized.isEmpty
+          ? 'Não foi possível iniciar a transmissão.'
+          : 'Não foi possível iniciar a transmissão: $sanitized';
       return _errorMessage;
     } finally {
       _isBusy = false;
@@ -459,7 +514,7 @@ final class LiveController extends ChangeNotifier {
     try {
       await _engine.stopBroadcast();
       _phase = BroadcastPhase.previewReady;
-      _currentBitrateKbps = 0;
+      _setBitrateKbps(0);
       _reconnectAttempt = 0;
     } finally {
       _isBusy = false;
@@ -481,8 +536,7 @@ final class LiveController extends ChangeNotifier {
         await _engine.setAppInBackground(false);
         await _engine.setKeepScreenOn(true);
         if (_liveStopwatch.isRunning) {
-          _liveElapsed = _liveStopwatch.elapsed;
-          _safeNotify();
+          _setElapsed(_liveStopwatch.elapsed);
         }
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
@@ -494,9 +548,17 @@ final class LiveController extends ChangeNotifier {
   }
 
   void _onEngineEvent(EngineTelemetryEvent event) {
+    if (_disposed) return;
+    var structuralStateChanged = false;
+
     if (event.phase != null) {
       final prevPhase = _phase;
-      _phase = event.phase!;
+      final nextPhase = event.phase!;
+      if (nextPhase != prevPhase) {
+        _phase = nextPhase;
+        structuralStateChanged = true;
+      }
+
       if (_phase == BroadcastPhase.live && prevPhase != BroadcastPhase.live) {
         if (!_liveStopwatch.isRunning) {
           _liveStopwatch
@@ -504,51 +566,80 @@ final class LiveController extends ChangeNotifier {
             ..start();
         }
         _startLiveClock();
-        _reconnectAttempt = 0;
-        _errorMessage = null;
+        if (_reconnectAttempt != 0) {
+          _reconnectAttempt = 0;
+          structuralStateChanged = true;
+        }
+        if (_errorMessage != null) {
+          _errorMessage = null;
+          structuralStateChanged = true;
+        }
       } else if (_phase == BroadcastPhase.previewReady ||
           _phase == BroadcastPhase.error ||
           _phase == BroadcastPhase.idle) {
         _stopLiveClock();
         if (_phase == BroadcastPhase.previewReady) {
-          _currentBitrateKbps = 0;
-          _errorMessage = null;
+          _setBitrateKbps(0);
+          if (_errorMessage != null) {
+            _errorMessage = null;
+            structuralStateChanged = true;
+          }
         }
       }
     }
 
     if (event.bitrateBps != null) {
-      _currentBitrateKbps = (event.bitrateBps! / 1000).round();
+      _setBitrateKbps((event.bitrateBps! / 1000).round());
     }
-    if (event.reconnectAttempt != null) {
+
+    if (event.reconnectAttempt != null &&
+        event.reconnectAttempt != _reconnectAttempt) {
       _reconnectAttempt = event.reconnectAttempt!;
+      structuralStateChanged = true;
     }
-    if (event.isMuted != null) {
+
+    if (event.isMuted != null && event.isMuted != _isMuted) {
       _isMuted = event.isMuted!;
+      structuralStateChanged = true;
     }
+
     if (event.activeCameraMode != null) {
-      _cameraMode = CameraMode.fromId(event.activeCameraMode);
-    }
-    if (event.effectiveCaptureNote != null) {
-      _hardwareBannerNote = event.effectiveCaptureNote!.isEmpty
-          ? null
-          : event.effectiveCaptureNote;
-    }
-    if (event.message != null && event.message!.isNotEmpty) {
-      if (_phase == BroadcastPhase.error ||
-          _phase == BroadcastPhase.reconnecting) {
-        _errorMessage = event.message;
+      final nextMode = CameraMode.fromId(event.activeCameraMode);
+      if (nextMode != _cameraMode) {
+        _cameraMode = nextMode;
+        structuralStateChanged = true;
       }
     }
-    _safeNotify();
+
+    if (event.effectiveCaptureNote != null) {
+      final nextNote = event.effectiveCaptureNote!.isEmpty
+          ? null
+          : event.effectiveCaptureNote;
+      if (nextNote != _hardwareBannerNote) {
+        _hardwareBannerNote = nextNote;
+        structuralStateChanged = true;
+      }
+    }
+
+    if (event.message != null && event.message!.isNotEmpty) {
+      if ((_phase == BroadcastPhase.error ||
+              _phase == BroadcastPhase.reconnecting) &&
+          _errorMessage != event.message) {
+        _errorMessage = event.message;
+        structuralStateChanged = true;
+      }
+    }
+
+    if (structuralStateChanged) {
+      _safeNotify();
+    }
   }
 
   void _startLiveClock() {
     _clockTimer?.cancel();
     _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (_disposed) return;
-      _liveElapsed = _liveStopwatch.elapsed;
-      _safeNotify();
+      _setElapsed(_liveStopwatch.elapsed);
     });
   }
 
@@ -558,7 +649,25 @@ final class LiveController extends ChangeNotifier {
     _liveStopwatch
       ..stop()
       ..reset();
-    _liveElapsed = Duration.zero;
+    _setElapsed(Duration.zero);
+  }
+
+  void _setElapsed(Duration value) {
+    if (!_disposed) {
+      elapsedNotifier.value = value;
+    }
+  }
+
+  void _setBitrateKbps(int value) {
+    if (!_disposed) {
+      bitrateNotifier.value = value;
+    }
+  }
+
+  void _setPipLayout(PipLayoutConfig value) {
+    if (!_disposed) {
+      pipLayoutNotifier.value = value;
+    }
   }
 
   void _safeNotify() {
@@ -573,6 +682,9 @@ final class LiveController extends ChangeNotifier {
     _geometryDebounce?.cancel();
     _clockTimer?.cancel();
     _telemetrySub?.cancel();
+    elapsedNotifier.dispose();
+    bitrateNotifier.dispose();
+    pipLayoutNotifier.dispose();
     unawaited(_engine.setKeepScreenOn(false));
     unawaited(_engine.disposeEngine());
     super.dispose();

@@ -11,9 +11,17 @@ import '../../domain/models/stream_platform.dart';
 /// e preferências não sensíveis de codificação/layout via `SharedPreferences`.
 final class SecureDestinationStorage implements DestinationStorage {
   SecureDestinationStorage({FlutterSecureStorage? secureStorage})
-    : _secureStorage = secureStorage ?? const FlutterSecureStorage();
+    : _secureStorage =
+          secureStorage ??
+          const FlutterSecureStorage(
+            aOptions: AndroidOptions(resetOnError: true),
+          );
 
   final FlutterSecureStorage _secureStorage;
+  Future<SharedPreferences>? _prefsFuture;
+
+  Future<SharedPreferences> get _prefs =>
+      _prefsFuture ??= SharedPreferences.getInstance();
 
   static const String _kSelectedPlatform = 'studio.selected_platform';
   static const String _kResolution = 'studio.resolution';
@@ -33,19 +41,19 @@ final class SecureDestinationStorage implements DestinationStorage {
 
   @override
   Future<StreamPlatform> loadSelectedPlatform() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs;
     return StreamPlatform.fromId(prefs.getString(_kSelectedPlatform));
   }
 
   @override
   Future<void> saveSelectedPlatform(StreamPlatform platform) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs;
     await prefs.setString(_kSelectedPlatform, platform.id);
   }
 
   @override
   Future<StreamDestination> loadDestination(StreamPlatform platform) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs;
     final savedUrl = prefs.getString(_serverUrlKey(platform));
     String savedKey = '';
     try {
@@ -77,20 +85,22 @@ final class SecureDestinationStorage implements DestinationStorage {
 
   @override
   Future<void> saveDestination(StreamDestination destination) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      _serverUrlKey(destination.platform),
-      destination.serverUrl.trim(),
-    );
-    await _secureStorage.write(
-      key: _streamKeySecretKey(destination.platform),
-      value: destination.streamKey.trim(),
-    );
+    final prefs = await _prefs;
+    await Future.wait<void>([
+      prefs.setString(
+        _serverUrlKey(destination.platform),
+        destination.serverUrl.trim(),
+      ),
+      _secureStorage.write(
+        key: _streamKeySecretKey(destination.platform),
+        value: destination.streamKey.trim(),
+      ),
+    ]);
   }
 
   @override
   Future<StreamConfig> loadStreamConfig() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs;
     final res = StreamResolution.fromId(prefs.getString(_kResolution));
     final fps = prefs.getInt(_kFps) == 60 ? 60 : 30;
     final bitrate = prefs.getInt(_kBitrateKbps) ?? 4000;
@@ -99,27 +109,29 @@ final class SecureDestinationStorage implements DestinationStorage {
 
   @override
   Future<void> saveStreamConfig(StreamConfig config) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kResolution, config.resolution.id);
-    await prefs.setInt(_kFps, config.fps);
-    await prefs.setInt(_kBitrateKbps, config.clampedBitrateKbps);
+    final prefs = await _prefs;
+    await Future.wait<void>([
+      prefs.setString(_kResolution, config.resolution.id),
+      prefs.setInt(_kFps, config.fps),
+      prefs.setInt(_kBitrateKbps, config.clampedBitrateKbps),
+    ]);
   }
 
   @override
   Future<CameraMode> loadPreferredCameraMode() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs;
     return CameraMode.fromId(prefs.getString(_kCameraMode));
   }
 
   @override
   Future<void> savePreferredCameraMode(CameraMode mode) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs;
     await prefs.setString(_kCameraMode, mode.id);
   }
 
   @override
   Future<PipLayoutConfig> loadPipLayout() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs;
     final corner = PipCornerPreset.fromId(prefs.getString(_kPipCorner));
     return PipLayoutConfig(
       isFrontInPip: prefs.getBool(_kPipFrontInPip) ?? true,
@@ -133,12 +145,14 @@ final class SecureDestinationStorage implements DestinationStorage {
 
   @override
   Future<void> savePipLayout(PipLayoutConfig layout) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_kPipFrontInPip, layout.isFrontInPip);
-    await prefs.setString(_kPipCorner, layout.corner.id);
-    await prefs.setDouble(_kPipNormX, layout.normX);
-    await prefs.setDouble(_kPipNormY, layout.normY);
-    await prefs.setDouble(_kPipScale, layout.scale);
-    await prefs.setBool(_kPipMirrorFront, layout.mirrorFront);
+    final prefs = await _prefs;
+    await Future.wait<void>([
+      prefs.setBool(_kPipFrontInPip, layout.isFrontInPip),
+      prefs.setString(_kPipCorner, layout.corner.id),
+      prefs.setDouble(_kPipNormX, layout.normX),
+      prefs.setDouble(_kPipNormY, layout.normY),
+      prefs.setDouble(_kPipScale, layout.scale),
+      prefs.setBool(_kPipMirrorFront, layout.mirrorFront),
+    ]);
   }
 }

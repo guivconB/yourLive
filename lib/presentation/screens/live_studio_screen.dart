@@ -29,11 +29,28 @@ class _LiveStudioScreenState extends State<LiveStudioScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final size = MediaQuery.sizeOf(context);
-      widget.controller.initialize(
-        isLandscape: size.width >= size.height,
-        displayRotationDegrees: 0,
-      );
+      widget.controller.initialize(isLandscape: size.width > size.height);
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final size = MediaQuery.sizeOf(context);
+    widget.controller.syncDisplayGeometry(
+      isLandscape: size.width > size.height,
+    );
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!mounted) return;
+    final view = View.maybeOf(context);
+    if (view == null || view.devicePixelRatio <= 0) return;
+    final logicalSize = view.physicalSize / view.devicePixelRatio;
+    widget.controller.syncDisplayGeometry(
+      isLandscape: logicalSize.width > logicalSize.height,
+    );
   }
 
   @override
@@ -102,10 +119,6 @@ class _LiveStudioScreenState extends State<LiveStudioScreen>
   @override
   Widget build(BuildContext context) {
     final metrics = AdaptiveMetrics.of(context);
-    widget.controller.syncDisplayGeometry(
-      isLandscape: metrics.isLandscape,
-      displayRotationDegrees: 0,
-    );
 
     return ListenableBuilder(
       listenable: widget.controller,

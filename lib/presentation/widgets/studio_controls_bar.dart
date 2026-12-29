@@ -270,126 +270,133 @@ class _CameraContextualTools extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (controller.cameraMode == CameraMode.dualPip) {
-      final pip = controller.pipLayout;
-      final swapDesc = pip.isFrontInPip
-          ? 'Fundo: Traseira • PiP: Frontal'
-          : 'Fundo: Frontal • PiP: Traseira';
+      return ValueListenableBuilder<PipLayoutConfig>(
+        valueListenable: controller.pipLayoutNotifier,
+        builder: (context, pip, _) {
+          final swapDesc = pip.isFrontInPip
+              ? 'Fundo: Traseira • PiP: Frontal'
+              : 'Fundo: Frontal • PiP: Traseira';
 
-      final cornerButtons = Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _CornerChip(
-            icon: Icons.north_west_rounded,
-            tooltip: 'Canto superior esquerdo',
-            selected: pip.corner == PipCornerPreset.topLeft,
-            onTap: () => controller.selectPipCorner(PipCornerPreset.topLeft),
-          ),
-          const SizedBox(width: 4),
-          _CornerChip(
-            icon: Icons.north_east_rounded,
-            tooltip: 'Canto superior direito',
-            selected: pip.corner == PipCornerPreset.topRight,
-            onTap: () => controller.selectPipCorner(PipCornerPreset.topRight),
-          ),
-          const SizedBox(width: 4),
-          _CornerChip(
-            icon: Icons.south_west_rounded,
-            tooltip: 'Canto inferior esquerdo',
-            selected: pip.corner == PipCornerPreset.bottomLeft,
-            onTap: () => controller.selectPipCorner(PipCornerPreset.bottomLeft),
-          ),
-          const SizedBox(width: 4),
-          _CornerChip(
-            icon: Icons.south_east_rounded,
-            tooltip: 'Canto inferior direito',
-            selected: pip.corner == PipCornerPreset.bottomRight,
-            onTap: () =>
-                controller.selectPipCorner(PipCornerPreset.bottomRight),
-          ),
-        ],
-      );
+          final cornerButtons = Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _CornerChip(
+                icon: Icons.north_west_rounded,
+                tooltip: 'Canto superior esquerdo',
+                selected: pip.corner == PipCornerPreset.topLeft,
+                onTap: () =>
+                    controller.selectPipCorner(PipCornerPreset.topLeft),
+              ),
+              const SizedBox(width: 4),
+              _CornerChip(
+                icon: Icons.north_east_rounded,
+                tooltip: 'Canto superior direito',
+                selected: pip.corner == PipCornerPreset.topRight,
+                onTap: () =>
+                    controller.selectPipCorner(PipCornerPreset.topRight),
+              ),
+              const SizedBox(width: 4),
+              _CornerChip(
+                icon: Icons.south_west_rounded,
+                tooltip: 'Canto inferior esquerdo',
+                selected: pip.corner == PipCornerPreset.bottomLeft,
+                onTap: () =>
+                    controller.selectPipCorner(PipCornerPreset.bottomLeft),
+              ),
+              const SizedBox(width: 4),
+              _CornerChip(
+                icon: Icons.south_east_rounded,
+                tooltip: 'Canto inferior direito',
+                selected: pip.corner == PipCornerPreset.bottomRight,
+                onTap: () =>
+                    controller.selectPipCorner(PipCornerPreset.bottomRight),
+              ),
+            ],
+          );
 
-      if (compact) {
-        return Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: controller.swapPipCameras,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: AppColors.textPrimary,
-                  side: const BorderSide(color: AppColors.borderSubtle),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-                icon: const Icon(
-                  Icons.swap_vert_rounded,
-                  size: 18,
-                  color: AppColors.accentCyan,
-                ),
-                label: Text(
-                  'Inverter (${pip.isFrontInPip ? "Frontal no PiP" : "Traseira no PiP"})',
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12),
-                ),
-              ),
-            ),
-            const SizedBox(width: AppSpacing.xs),
-            cornerButtons,
-          ],
-        );
-      }
-
-      return Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: AppColors.surfaceElevated,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: AppColors.borderSubtle),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              swapDesc,
-              style: const TextStyle(
-                color: AppColors.textSecondary,
-                fontSize: 12,
-              ),
-            ),
-            const SizedBox(height: AppSpacing.xs),
-            OutlinedButton.icon(
-              onPressed: controller.swapPipCameras,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: AppColors.textPrimary,
-                side: const BorderSide(color: AppColors.accentCyan),
-              ),
-              icon: const Icon(Icons.flip_camera_android_rounded, size: 18),
-              label: const Text('Inverter Fundo ↔ PiP'),
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: AppSpacing.xs,
-              runSpacing: AppSpacing.xs,
+          if (compact) {
+            return Row(
               children: [
-                const Text(
-                  'Posição PiP:',
-                  style: TextStyle(
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: controller.swapPipCameras,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppColors.textPrimary,
+                      side: const BorderSide(color: AppColors.borderSubtle),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    icon: const Icon(
+                      Icons.swap_vert_rounded,
+                      size: 18,
+                      color: AppColors.accentCyan,
+                    ),
+                    label: Text(
+                      'Inverter (${pip.isFrontInPip ? "Frontal no PiP" : "Traseira no PiP"})',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: AppSpacing.xs),
+                cornerButtons,
+              ],
+            );
+          }
+
+          return Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AppColors.surfaceElevated,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppColors.borderSubtle),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  swapDesc,
+                  style: const TextStyle(
                     color: AppColors.textSecondary,
                     fontSize: 12,
                   ),
                 ),
-                cornerButtons,
+                const SizedBox(height: AppSpacing.xs),
+                OutlinedButton.icon(
+                  onPressed: controller.swapPipCameras,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.textPrimary,
+                    side: const BorderSide(color: AppColors.accentCyan),
+                  ),
+                  icon: const Icon(Icons.flip_camera_android_rounded, size: 18),
+                  label: const Text('Inverter Fundo ↔ PiP'),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: AppSpacing.xs,
+                  runSpacing: AppSpacing.xs,
+                  children: [
+                    const Text(
+                      'Posição PiP:',
+                      style: TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                    cornerButtons,
+                  ],
+                ),
               ],
             ),
-          ],
-        ),
+          );
+        },
       );
     }
 

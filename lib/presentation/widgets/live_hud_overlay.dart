@@ -48,17 +48,23 @@ class LiveHudOverlay extends StatelessWidget {
                     reconnectAttempt: controller.reconnectAttempt,
                   ),
                   if (phase.isActiveSession)
-                    _HudMetricPill(
-                      icon: Icons.timer_outlined,
-                      label: _formatDuration(controller.liveElapsed),
+                    ValueListenableBuilder<Duration>(
+                      valueListenable: controller.elapsedNotifier,
+                      builder: (context, elapsed, _) => _HudMetricPill(
+                        icon: Icons.timer_outlined,
+                        label: _formatDuration(elapsed),
+                        monospace: true,
+                      ),
+                    ),
+                  ValueListenableBuilder<int>(
+                    valueListenable: controller.bitrateNotifier,
+                    builder: (context, liveBitrateKbps, _) => _HudMetricPill(
+                      icon: Icons.speed_rounded,
+                      label: phase == BroadcastPhase.live
+                          ? '$liveBitrateKbps kbps'
+                          : '${controller.streamConfig.clampedBitrateKbps} kbps (alvo)',
                       monospace: true,
                     ),
-                  _HudMetricPill(
-                    icon: Icons.speed_rounded,
-                    label: phase == BroadcastPhase.live
-                        ? '${controller.currentBitrateKbps} kbps'
-                        : '${controller.streamConfig.clampedBitrateKbps} kbps (alvo)',
-                    monospace: true,
                   ),
                   _MicIndicatorPill(
                     isMuted: controller.isMuted,
@@ -151,7 +157,33 @@ class _StatusPillState extends State<_StatusPill>
   late final AnimationController _pulse = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 900),
-  )..repeat(reverse: true);
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _syncPulseState();
+  }
+
+  @override
+  void didUpdateWidget(covariant _StatusPill oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.phase.isActiveSession != widget.phase.isActiveSession) {
+      _syncPulseState();
+    }
+  }
+
+  void _syncPulseState() {
+    if (widget.phase.isActiveSession) {
+      if (!_pulse.isAnimating) {
+        _pulse.repeat(reverse: true);
+      }
+    } else {
+      _pulse
+        ..stop()
+        ..reset();
+    }
+  }
 
   @override
   void dispose() {
