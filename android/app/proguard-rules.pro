@@ -9,6 +9,7 @@
 -keep class io.flutter.view.** { *; }
 -keep class io.flutter.** { *; }
 -keep class io.flutter.plugins.** { *; }
+-dontwarn com.google.android.play.core.**
 
 # RootEncoder 2.8.2 (RTMP/RTMPS sockets, TLS, MediaCodec, VideoSource, AudioSource)
 -keep class com.pedro.** { *; }
