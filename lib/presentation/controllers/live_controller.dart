@@ -15,9 +15,11 @@ import '../../domain/models/stream_telemetry.dart';
 /// Controlador central do estúdio de transmissão (`ChangeNotifier` limpo e testável).
 /// Orquestra permissões, preview Dual/Single Camera, persistência segura e ciclo RTMP/RTMPS.
 final class LiveController extends ChangeNotifier {
-  LiveController({required StreamOutputEngine engine, required DestinationStorage storage})
-    : _engine = engine,
-      _storage = storage;
+  LiveController({
+    required this._engine,
+    required this._storage,
+    Stopwatch? liveStopwatch,
+  }) : _liveStopwatch = liveStopwatch ?? Stopwatch();
 
   final StreamOutputEngine _engine;
   final DestinationStorage _storage;
@@ -32,7 +34,7 @@ final class LiveController extends ChangeNotifier {
       ValueNotifier<PipLayoutConfig>(const PipLayoutConfig());
 
   StreamSubscription<EngineTelemetryEvent>? _telemetrySub;
-  final Stopwatch _liveStopwatch = Stopwatch();
+  final Stopwatch _liveStopwatch;
   final Stopwatch _pipEngineThrottleWatch = Stopwatch();
   final Stopwatch _bitrateEngineThrottleWatch = Stopwatch();
   Timer? _clockTimer;

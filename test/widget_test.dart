@@ -314,7 +314,10 @@ void main() {
 
       expect(find.textContaining('16:9'), findsOneWidget);
 
-      await tester.tap(find.text('Iniciar Live'));
+      final startLiveFinder = find.text('Iniciar Live');
+      await tester.ensureVisible(startLiveFinder);
+      await tester.pump();
+      await tester.tap(startLiveFinder);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
@@ -364,10 +367,23 @@ void main() {
         expect(listView.controller, same(sheet.scrollController));
         expect(sheet.scrollController!.hasClients, isTrue);
 
+        final settingsScrollable = find
+            .descendant(
+              of: find.byType(SettingsSheet),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+
         // Digitação rápida não deve gravar no Keystore a cada tecla antes de 400ms
-        final keyField = find.widgetWithText(
-          TextField,
-          'Stream Key (YouTube)',
+        final keyField = find.byWidgetPredicate(
+          (w) =>
+              w is TextField &&
+              w.decoration?.labelText == 'Stream Key (YouTube)',
+        );
+        await tester.scrollUntilVisible(
+          keyField,
+          120,
+          scrollable: settingsScrollable,
         );
         await tester.enterText(keyField, 'yt-step-1');
         await tester.pump(const Duration(milliseconds: 120));
@@ -388,7 +404,13 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         expect(storage.saveDestinationCalls, 1);
 
-        await tester.tap(find.widgetWithText(ChoiceChip, 'Twitch'));
+        final twitchChip = find.widgetWithText(ChoiceChip, 'Twitch');
+        await tester.scrollUntilVisible(
+          twitchChip,
+          -120,
+          scrollable: settingsScrollable,
+        );
+        await tester.tap(twitchChip);
         await tester.pumpAndSettle();
         expect(storage.saveDestinationCalls, 2);
         expect(
@@ -397,9 +419,15 @@ void main() {
         );
 
         // Flush imediato ao fechar o modal antes do debounce expirar
-        final twitchKeyField = find.widgetWithText(
-          TextField,
-          'Stream Key (Twitch)',
+        final twitchKeyField = find.byWidgetPredicate(
+          (w) =>
+              w is TextField &&
+              w.decoration?.labelText == 'Stream Key (Twitch)',
+        );
+        await tester.scrollUntilVisible(
+          twitchKeyField,
+          120,
+          scrollable: settingsScrollable,
         );
         await tester.enterText(twitchKeyField, 'twitch-key-on-close');
         await tester.pump(const Duration(milliseconds: 80));

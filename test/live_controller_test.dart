@@ -194,6 +194,32 @@ final class SpyDestinationStorage implements DestinationStorage {
   }
 }
 
+final class _FakeStopwatch extends Stopwatch {
+  bool _running = false;
+  Duration _elapsed = Duration.zero;
+
+  void advance(Duration delta) {
+    if (_running) {
+      _elapsed += delta;
+    }
+  }
+
+  @override
+  bool get isRunning => _running;
+
+  @override
+  Duration get elapsed => _elapsed;
+
+  @override
+  void start() => _running = true;
+
+  @override
+  void stop() => _running = false;
+
+  @override
+  void reset() => _elapsed = Duration.zero;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -402,7 +428,12 @@ void main() {
       (tester) async {
         final engine = ControllableFakeEngine(autoEmitLiveOnStart: true);
         final storage = SpyDestinationStorage();
-        final controller = LiveController(engine: engine, storage: storage);
+        final fakeStopwatch = _FakeStopwatch();
+        final controller = LiveController(
+          engine: engine,
+          storage: storage,
+          liveStopwatch: fakeStopwatch,
+        );
         addTearDown(controller.dispose);
 
         await controller.initialize(isLandscape: true);
@@ -424,8 +455,9 @@ void main() {
         expect(globalNotifications, 0);
 
         // 2. Tick do cronômetro da live (elapsedNotifier)
+        fakeStopwatch.advance(const Duration(seconds: 2));
         await tester.pump(const Duration(seconds: 2));
-        expect(controller.elapsedNotifier.value.inSeconds, greaterThanOrEqualTo(1));
+        expect(controller.elapsedNotifier.value, const Duration(seconds: 2));
         expect(globalNotifications, 0);
 
         // 3. Arraste 60Hz do PiP e preview de escala PiP
